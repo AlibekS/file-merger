@@ -1,7 +1,7 @@
 {
   "name": "pdf-studio",
   "productName": "PDF Studio",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Локальное десктопное приложение для объединения, разделения, сжатия PDF и конвертации Word ⇄ PDF без лимитов",
   "main": "out/main/index.js",
   "license": "MIT",
