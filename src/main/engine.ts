@@ -153,9 +153,9 @@ export async function inspect(id: string, path: string, password?: string, signa
 
   // Без qpdf: страницы из сканера или (для небольших файлов) через pdf-lib.
   if (info.stats.encrypted) {
-    const { gs } = findTools()
     if (!password) return { ...info, needsPassword: true, pages: info.stats.pageHint || null }
-    if (!gs) return { ...info, error: 'Для зашифрованных файлов нужен qpdf или Ghostscript' }
+    // Пароль здесь не проверить; встроенный конвертер «PDF в Word» (pdf.js) откроет файл и без gs/qpdf,
+    // а инструменты, которым они нужны, сообщат об этом при обработке файла.
     return { ...info, passwordOk: true, pages: info.stats.pageHint || null }
   }
   if (info.stats.pageHint > 0) {
@@ -499,7 +499,20 @@ export async function extractRanges(
 }
 
 /** Расшифровывает PDF во временный файл (для движков, которые не умеют открывать PDF с паролем). */
-export async function decryptPdf(input: string, output: string, password: string, signal?: AbortSignal): Promise<void> {
+/**
+ * Зашифрован ли PDF — в том числе только паролем владельца (открывается без пароля, но с запретом
+ * копирования и редактирования). Без qpdf ответ неизвестен: false.
+ */
+export async function isEncrypted(input: string, signal?: AbortSignal): Promise<boolean> {
+  const { qpdf } = findTools()
+  if (!qpdf) return false
+  // 0 — зашифрован, 2 — нет
+  const r = await runQpdf(qpdf, ['--is-encrypted', input], { signal })
+  return r.code === 0
+}
+
+/** Снимает шифрование; password может быть пустым для файлов только с паролем владельца. */
+export async function decryptPdf(input: string, output: string, password: string | undefined, signal?: AbortSignal): Promise<void> {
   const { qpdf } = findTools()
   if (!qpdf) throw new PasswordError('Для зашифрованных файлов нужен qpdf')
   const r = await runQpdf(qpdf, [...pw(password), '--decrypt', input, output], { signal })

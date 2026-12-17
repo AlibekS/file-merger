@@ -68,6 +68,8 @@ export function Thumbs({
     setDoc(null)
     setError(null)
     releaseAll()
+    // Shift+клик не должен продолжать диапазон от страницы предыдущего документа.
+    lastClicked.current = null
     setVersion((v) => v + 1)
     const fail = (message: string): void => {
       if (!cancelled) setError(`Не удалось открыть: ${message}`)

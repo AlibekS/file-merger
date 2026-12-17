@@ -167,3 +167,27 @@ c.setFont(fonts['regular'], 14); c.drawString(72, 500, 'Альбомная ст�
 c.showPage()
 c.save()
 subprocess.run(['qpdf', '--encrypt', 'secret', 'owner', '256', '--', f'{out}/rich.pdf', f'{out}/rich-locked.pdf'], check=True)
+
+# 8. Список с выступом (маркер на поле, перенесённые строки — под текстом), крупная схема на ~80% листа
+#    с подписью под ней, и PDF только с паролем владельца (открывается без пароля, правка запрещена).
+c = canvas.Canvas(f'{out}/layout.pdf', pagesize=A4)
+c.setFont(fonts['regular'], 11)
+item = ('Пункт списка с длинным текстом, который не помещается в одну строку и переносится ' if cyr else
+        'A list item with long text that does not fit on one line and wraps ') * 2
+y = 780
+for n in range(2):
+    lines = wrap(item + f'#{n + 1}.', A4[0] - 162, fonts['regular'], 11)
+    c.drawString(72, y, '•')
+    for ln in lines:
+        c.drawString(90, y, ln); y -= 14
+    y -= 6
+c.showPage()
+fig = photo(800, 1000, 11)
+buf = io.BytesIO(); fig.save(buf, 'JPEG', quality=80); buf.seek(0)
+c.drawImage(ImageReader(buf), 20, 90, width=A4[0] - 40, height=A4[1] - 110)
+c.setFont(fonts['regular'], 11)
+c.drawCentredString(A4[0] / 2, 60, 'Рис. 1. Схема архитектуры системы' if cyr else 'Figure 1. System architecture diagram')
+c.showPage()
+c.save()
+subprocess.run(['qpdf', '--encrypt', '', 'owner-only', '256', '--modify=none', '--extract=n', '--',
+                f'{out}/layout.pdf', f'{out}/owner-locked.pdf'], check=True)

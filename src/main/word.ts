@@ -233,9 +233,14 @@ try {
 
 const fromB64 = (s: string): string => Buffer.from(s, 'base64').toString('utf8')
 
-function wordMessage(raw: string): string {
+function wordMessage(raw: string, op: WordOp): string {
   const msg = raw.trim().replace(/\s+/g, ' ')
-  if (/password|парол/i.test(msg)) return 'Документ защищён паролем — снимите пароль в Word и добавьте файл снова'
+  if (op === 'docx') {
+    if (/password|парол/i.test(msg)) return 'PDF защищён паролем — введите пароль к файлу в списке'
+    if (/permission|protect|restrict|разреш|защищ|огранич/i.test(msg)) {
+      return 'Microsoft Word не открывает этот PDF из-за ограничений на редактирование — выберите встроенный движок или LibreOffice'
+    }
+  } else if (/password|парол/i.test(msg)) return 'Документ защищён паролем — снимите пароль в Word и добавьте файл снова'
   return msg ? `Microsoft Word: ${msg}` : 'Microsoft Word не смог открыть документ'
 }
 
@@ -386,7 +391,7 @@ export class WordSession {
       }
       if (line === 'EXIT') throw new Error('Microsoft Word неожиданно завершил работу')
       if (signal?.aborted) throw new CancelledError()
-      if (line.startsWith('ERR ')) throw new Error(wordMessage(fromB64(line.slice(4))))
+      if (line.startsWith('ERR ')) throw new Error(wordMessage(fromB64(line.slice(4)), op))
       if (line !== 'OK' || !existsSync(tmp)) throw new Error(`Microsoft Word не создал ${op === 'docx' ? 'документ' : 'PDF'}`)
       await commit(tmp, dst)
     } finally {

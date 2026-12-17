@@ -360,7 +360,9 @@ export function startJob(wc: WebContents, req: JobRequest): string {
             if (!parsed || parsed.error) throw new Error(parsed?.error ?? 'Неверные диапазоны')
             ranges = f.pages ? clampRanges(parsed.ranges, f.pages) : parsed.ranges
           } else {
-            ranges = pagesToRanges(req.pagesByFile?.[f.id] ?? [])
+            // Страницы приходят из интерфейса — всё равно не выходим за пределы документа.
+            const picked = pagesToRanges((req.pagesByFile?.[f.id] ?? []).filter((n) => Number.isInteger(n) && n >= 1))
+            ranges = f.pages ? clampRanges(picked, f.pages) : picked
           }
           if (!ranges.length) {
             rep.file(f.id, 'skipped', { message: 'Нет выбранных страниц в пределах документа' })

@@ -43,10 +43,10 @@ export function SplitView({ onBack }: { onBack: () => void }) {
   const dragging = useWindowDrop(add, !job.running)
   const pick = async () => add(await window.pdf.pickFiles())
 
-  // Активный файл для визуального режима — первый открываемый.
+  // Активный файл для визуального режима — первый открываемый (в том числе уже обработанный).
   useEffect(() => {
     if (activeId && files.items[activeId]) return
-    const first = files.list.find((f) => f.status === 'ready')
+    const first = files.list.find(isRunnable)
     setActiveId(first?.id ?? null)
   }, [files.list, files.items, activeId])
 
@@ -56,7 +56,8 @@ export function SplitView({ onBack }: { onBack: () => void }) {
   const maxPages = runnable.reduce((m, f) => Math.max(m, f.info?.pages ?? 0), 0)
   const allCounted = runnable.length > 0 && runnable.every((f) => !!f.info?.pages)
   const parsed = useMemo(() => (mode === 'ranges' ? parseRanges(ranges) : null), [mode, ranges])
-  const selectedTotal = Object.entries(selection).reduce((s, [id, set]) => s + (files.items[id] ? set.size : 0), 0)
+  // Только у файлов, которые пойдут в задание: отметки у пропущенного файла задание не запускают.
+  const selectedTotal = runnable.reduce((s, f) => s + (selection[f.id]?.size ?? 0), 0)
 
   let blocker: string | null = null
   if (files.list.some((f) => f.status === 'pending')) blocker = 'Идёт анализ файлов…'
@@ -144,6 +145,7 @@ export function SplitView({ onBack }: { onBack: () => void }) {
               />
               {active && active.status !== 'pending' && !active.info?.error && active.status !== 'locked' ? (
                 <Thumbs
+                  key={active.id}
                   item={active}
                   selected={selection[active.id] ?? new Set()}
                   onChange={(s) => setSelection((prev) => ({ ...prev, [active.id]: s }))}

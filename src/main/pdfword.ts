@@ -7,7 +7,7 @@
 import { BrowserWindow } from 'electron'
 import { join } from 'node:path'
 import { CancelledError } from './proc'
-import { PasswordError, decryptPdf } from './engine'
+import { PasswordError, decryptPdf, isEncrypted } from './engine'
 import { DocxBuilder } from './docx-writer'
 import { WordSession, abortable, convertWithLibreOffice } from './word'
 import { commit, safeRm, tempSibling } from './fsutil'
@@ -90,8 +90,9 @@ export async function convertPdfBuiltin(
 }
 
 /**
- * PDF → .docx выбранным движком. Word и LibreOffice не открывают зашифрованные PDF —
- * для них файл сначала расшифровывается во временную копию (qpdf).
+ * PDF → .docx выбранным движком. Word и LibreOffice не открывают зашифрованные PDF, а Word ещё и
+ * соблюдает запрет редактирования у файлов только с паролем владельца, — для них файл сначала
+ * расшифровывается во временную копию (qpdf).
  */
 export async function convertPdfToWord(
   engine: WordEngine,
@@ -102,10 +103,11 @@ export async function convertPdfToWord(
 ): Promise<void> {
   if (engine === 'builtin') return convertPdfBuiltin(file.path, file.size, dst, ctx.fileUrl, opts)
   let src = file.path
-  const decrypted = file.password ? tempSibling(dst) + '.pdf' : null
+  const encrypted = !!file.password || (await isEncrypted(file.path, opts.signal))
+  const decrypted = encrypted ? tempSibling(dst) + '.pdf' : null
   try {
     if (decrypted) {
-      await decryptPdf(file.path, decrypted, file.password!, opts.signal)
+      await decryptPdf(file.path, decrypted, file.password, opts.signal)
       src = decrypted
     }
     if (engine === 'word') {

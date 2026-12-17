@@ -22,10 +22,12 @@ protocol.registerSchemesAsPrivileged([
 ])
 
 /** Пробное сжатие, запущенное прямо сейчас (не привязано к заданиям, отменяется при выходе). */
-const sampleAbort = new AbortController()
+let sampleAbort = new AbortController()
 const activeSamples = new Set<Promise<void>>()
 let quitting = false
 let readyToQuit = false
+/** Сколько ждать остановки фоновой работы и заданий при выходе. */
+const QUIT_TIMEOUT_MS = 10_000
 
 /** Только файлы, выбранные пользователем, доступны через протокол (ключи — pathKey). */
 const allowedFiles = new Set<string>()
@@ -394,7 +396,16 @@ function registerIpc(): void {
 app.whenReady().then(() => {
   registerProtocol()
   registerIpc()
-  initUpdater(() => win)
+  initUpdater(() => win, {
+    isBusy: hasActiveJobs,
+    prepareQuit: prepareQuitForUpdate,
+    cancelQuit: () => {
+      // установщик не запустился — снова разрешаем фоновую работу и обычный выход
+      quitting = false
+      readyToQuit = false
+      if (sampleAbort.signal.aborted) sampleAbort = new AbortController()
+    }
+  })
   createWindow()
   // Скрытые окна конвертеров тоже входят в getAllWindows — проверяем именно главное окно.
   app.on('activate', () => {
@@ -420,9 +431,22 @@ app.on('window-all-closed', () => {
   if (!isMac) app.quit()
 })
 
+/**
+ * Перед установкой обновления: останавливаем пробное сжатие и анализ, ждём удаления их временных
+ * файлов и убираем профили LibreOffice и Word — установщик вскоре принудительно завершит программу.
+ */
+async function prepareQuitForUpdate(): Promise<void> {
+  quitting = true
+  sampleAbort.abort()
+  const stopped = Promise.all([...activeSamples]).catch(() => undefined)
+  await Promise.race([stopped, new Promise<void>((r) => setTimeout(r, QUIT_TIMEOUT_MS))])
+  cleanupLibreOfficeProfiles()
+  killWordSessions()
+  readyToQuit = true
+}
+
 // Перед выходом останавливаем всё, что запущено: отменяем задания и пробное сжатие,
 // ждём завершения дочерних gs/qpdf и удаления их .part-файлов, и только потом выходим.
-const QUIT_TIMEOUT_MS = 10_000
 app.on('before-quit', (e) => {
   if (readyToQuit) return
   if (!quitting && !hasActiveJobs() && activeSamples.size === 0) return
