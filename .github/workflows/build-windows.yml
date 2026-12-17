@@ -1,11 +1,12 @@
 name: Windows installer
 
+# Версия релиза — поле version в package.json (единственный источник).
+# Выпуск новой версии:
+#   npm version patch   (или minor / major — меняет package.json и ставит тег v<версия>)
+#   git push --follow-tags
+# Ручной запуск собирает и публикует ту версию, что записана в package.json, если такого релиза ещё нет.
 on:
   workflow_dispatch:
-    inputs:
-      version:
-        description: 'Версия релиза (без «v»)'
-        default: '1.0.0'
   push:
     tags: ['v*']
 
@@ -17,6 +18,33 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # Тег = v<version из package.json>, версия больше последнего релиза — иначе установленные
+      # программы не увидят обновления (или увидят не ту версию).
+      - name: Check release version
+        id: ver
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(node -p "require('./package.json').version")
+          tag="v$version"
+          if [ "$GITHUB_EVENT_NAME" = "push" ]; then
+            tag_arg="--tag $GITHUB_REF_NAME"
+          else
+            tag_arg=""
+            if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+              echo "::error::Релиз $tag уже выпущен. Увеличьте версию: npm version patch && git push --follow-tags"
+              exit 1
+            fi
+          fi
+          # последний опубликованный релиз, кроме собираемого (на случай перезапуска сборки)
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" \
+            --jq "[.[] | select(.draft | not) | select(.prerelease | not) | select(.tag_name != \"$tag\")][0].tag_name // empty")
+          node scripts/check-release-version.mjs $tag_arg ${latest:+--latest "$latest"}
+
       - uses: actions/setup-node@v4
         with:
           node-version: 22
@@ -25,25 +53,40 @@ jobs:
       - run: node scripts/fetch-win-engines.mjs
       - run: node scripts/check-win-engines.mjs
       - run: npx electron-vite build
-      # Версия установщика и имён файлов = версия релиза (поле запуска или тег без «v»),
-      # а не то, что записано в package.json.
+
+      # --publish never: загрузку делает шаг ниже, но latest.yml и .blockmap для обновлятора
+      # electron-builder всё равно создаёт (по build.publish в package.json).
       - name: Build installer
+        run: npx electron-builder --win --publish never
+
+      - name: Check update files
         shell: bash
-        env:
-          RELEASE_VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
-        run: npx electron-builder --win --publish never -c.extraMetadata.version="${RELEASE_VERSION#v}"
+        run: |
+          ls -la release
+          test -f release/latest.yml || { echo "::error::Нет release/latest.yml — установленные программы не смогут обновиться"; exit 1; }
+          grep -q "version: ${{ steps.ver.outputs.version }}" release/latest.yml || { echo "::error::Версия в latest.yml не совпадает с package.json"; cat release/latest.yml; exit 1; }
+
       - uses: actions/upload-artifact@v4
         with:
           name: PDF-Studio-Windows
-          path: release/*.exe
+          path: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
+
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
+          tag_name: ${{ steps.ver.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: PDF Studio ${{ github.event_name == 'workflow_dispatch' && format('v{0}', inputs.version) || github.ref_name }}
-          files: release/*.exe
+          name: PDF Studio ${{ steps.ver.outputs.tag }}
+          # latest.yml и .blockmap нужны кнопке «Проверить обновления» в уже установленных программах.
+          files: |
+            release/*.exe
+            release/*.blockmap
+            release/latest.yml
           body: |
             **Установка:** скачайте `PDF-Studio-Setup-*.exe` и запустите.
-            `PDF-Studio-Portable-*.exe` — версия без установки.
+            Если программа уже установлена — она сама предложит обновиться («Проверить обновления» на главном экране).
+            `PDF-Studio-Portable-*.exe` — версия без установки (обновляется вручную).
             Если Windows SmartScreen предупреждает: «Подробнее» → «Выполнить в любом случае».

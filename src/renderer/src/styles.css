@@ -433,7 +433,7 @@ input[type='range']::-webkit-slider-thumb {
   align-items: center;
   /* safe: если карточки не помещаются по высоте, верх не обрезается, а появляется прокрутка */
   justify-content: safe center;
-  padding: 24px 28px 48px;
+  padding: 16px 28px 18px;
   animation: fade-in 0.4s var(--ease);
 }
 .home h1 {
@@ -447,7 +447,7 @@ input[type='range']::-webkit-slider-thumb {
 .home .lead {
   color: var(--text-2);
   font-size: 15px;
-  margin: 0 0 36px;
+  margin: 0 0 30px;
   text-align: center;
   max-width: 560px;
 }
@@ -495,8 +495,8 @@ input[type='range']::-webkit-slider-thumb {
 }
 .tool-card {
   text-align: left;
-  padding: 28px 30px 30px;
-  min-height: 230px;
+  padding: 24px 28px 24px;
+  min-height: 220px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -524,7 +524,7 @@ input[type='range']::-webkit-slider-thumb {
 .tool-card svg {
   width: 56px;
   height: 56px;
-  margin-bottom: 24px;
+  margin-bottom: 18px;
   transition: transform 0.35s var(--ease);
 }
 .tool-card:hover svg {
@@ -535,7 +535,7 @@ input[type='range']::-webkit-slider-thumb {
   font-size: 23px;
   font-weight: 650;
   letter-spacing: -0.015em;
-  margin: 0 0 12px;
+  margin: 0 0 10px;
 }
 .tool-card p {
   margin: 0;
@@ -1472,4 +1472,77 @@ input[type='range']::-webkit-slider-thumb {
   .depth output {
     display: none;
   }
+}
+
+/* ───────────────────────── Обновление приложения ───────────────────────── */
+
+.update-card {
+  position: fixed;
+  right: 20px;
+  bottom: 20px;
+  z-index: 70;
+  width: min(360px, calc(100vw - 40px));
+  padding: 16px 18px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  animation: fade-in 0.25s var(--ease);
+}
+.update-title {
+  font-weight: 650;
+  font-size: 14px;
+}
+.update-text {
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.45;
+}
+.update-card[data-state='error'] .update-text {
+  color: var(--danger);
+}
+.update-card .track-lg {
+  flex: none;
+}
+.update-actions {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+}
+
+.version-line {
+  margin-top: 22px;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: baseline;
+  gap: 6px 14px;
+  font-size: 12.5px;
+  color: var(--text-3);
+  text-align: center;
+  max-width: 720px;
+}
+.version-line .note {
+  color: var(--text-2);
+}
+.version-line .err {
+  color: var(--danger);
+}
+.link-btn {
+  border: 0;
+  padding: 0;
+  background: none;
+  font: inherit;
+  color: var(--coral);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-color: color-mix(in srgb, currentColor 40%, transparent);
+}
+.link-btn:hover {
+  text-decoration-color: currentColor;
+}
+.link-btn:focus-visible {
+  outline: 2px solid var(--coral);
+  outline-offset: 2px;
+  border-radius: 3px;
 }

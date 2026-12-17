@@ -28,6 +28,12 @@ const api: PdfApi = {
   setAppearance: (opts) => ipcRenderer.invoke('app:appearance', opts),
   onGlassFallback: (cb) => subscribe('app:glass-fallback', cb),
   getPathForFile: (file) => webUtils.getPathForFile(file),
+  updateInfo: () => ipcRenderer.invoke('update:info'),
+  checkForUpdates: (manual) => ipcRenderer.invoke('update:check', !!manual),
+  downloadUpdate: () => ipcRenderer.invoke('update:download'),
+  installUpdate: () => ipcRenderer.invoke('update:install'),
+  openReleasePage: () => ipcRenderer.invoke('update:open-page'),
+  onUpdateState: (cb) => subscribe('update:state', cb),
   fileUrl: (path) => `pdfstudio://file/${encodeURIComponent(path)}`
 }
 

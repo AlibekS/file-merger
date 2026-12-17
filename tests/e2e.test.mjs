@@ -2,10 +2,13 @@
 // Запуск: npm run build && python3 tests/make_fixtures.py && xvfb-run -a node --test tests/
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { existsSync, readdirSync, statSync, rmSync, mkdirSync } from 'node:fs'
+import { existsSync, readdirSync, statSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
+import { createServer } from 'node:http'
+import { createHash, randomBytes } from 'node:crypto'
 
 const require = createRequire(import.meta.url)
 const { _electron } = require('playwright')
@@ -14,6 +17,15 @@ const root = resolve(import.meta.dirname, '..')
 const fx = join(root, 'tests/.tmp/fixtures')
 const outDir = join(root, 'tests/.tmp/out')
 let app, page
+
+/**
+ * Локальный «сервер релизов» для проверки обновлений: отдаёт latest-linux.yml с версией feed.version
+ * (null — 404, как у релиза без файла обновления) и сам файл новой версии.
+ */
+const feed = { version: null, file: randomBytes(3 * 1024 * 1024) }
+let feedServer
+const feedSha = createHash('sha512').update(feed.file).digest('base64')
+const updaterCache = join(homedir(), '.cache', 'pdf-studio-updater-test')
 
 const pages = (p) => Number(execFileSync('qpdf', ['--show-npages', p]).toString())
 
@@ -66,13 +78,47 @@ const jf = (e, extra = {}) => ({ id: e.id, path: e.path, name: e.name, size: e.s
 before(async () => {
   rmSync(outDir, { recursive: true, force: true })
   mkdirSync(outDir, { recursive: true })
-  app = await _electron.launch({ executablePath: require('electron'), args: ['--no-sandbox', root], env: { ...process.env, ELECTRON_DISABLE_SECURITY_WARNINGS: '1' } })
+  rmSync(updaterCache, { recursive: true, force: true })
+  feedServer = createServer((req, res) => {
+    const name = `PDF-Studio-${feed.version}.AppImage`
+    const url = req.url.split('?')[0]
+    if (feed.version && url === '/latest-linux.yml') {
+      res.setHeader('Content-Type', 'text/yaml')
+      res.end(
+        `version: ${feed.version}\nfiles:\n  - url: ${name}\n    sha512: ${feedSha}\n    size: ${feed.file.length}\n` +
+          `path: ${name}\nsha512: ${feedSha}\nreleaseDate: '2026-01-01T00:00:00.000Z'\n`
+      )
+    } else if (feed.version && url === `/${name}`) {
+      res.setHeader('Content-Length', feed.file.length)
+      res.end(feed.file)
+    } else {
+      res.statusCode = 404
+      res.end('not found')
+    }
+  })
+  await new Promise((r) => feedServer.listen(0, '127.0.0.1', r))
+  // обновлятор Linux заменяет файл AppImage — подставляем заглушку
+  const appImage = join(outDir, 'fake.AppImage')
+  writeFileSync(appImage, 'old')
+  app = await _electron.launch({
+    executablePath: require('electron'),
+    args: ['--no-sandbox', root],
+    env: {
+      ...process.env,
+      ELECTRON_DISABLE_SECURITY_WARNINGS: '1',
+      PDFSTUDIO_UPDATE_FEED: `http://127.0.0.1:${feedServer.address().port}/`,
+      PDFSTUDIO_NO_AUTO_UPDATE_CHECK: '1',
+      APPIMAGE: appImage
+    }
+  })
   page = await app.firstWindow()
   await page.waitForSelector('.tool-card')
 })
 
 after(async () => {
   await app?.close()
+  feedServer?.close()
+  rmSync(updaterCache, { recursive: true, force: true })
 })
 
 test('главный экран: пять карточек', async () => {
@@ -476,4 +522,39 @@ test('миниатюры: документ на 5000 страниц — в DOM �
   assert.ok(first > 2000, `видна середина документа: ${first}`)
   await page.click('text=Назад')
   await page.waitForSelector('.tool-card')
+})
+
+test('обновление: проверка, ошибка, новая версия, загрузка', async () => {
+  const { version } = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'))
+  await page.waitForSelector('.version-line')
+  assert.match(await page.textContent('.version-line'), new RegExp(`PDF Studio v${version.replace(/\./g, '\\.')}`))
+
+  // в релизе нет latest.yml → понятная ошибка, а не зависание
+  feed.version = null
+  await page.click('.version-line >> text=Проверить обновления')
+  await page.waitForSelector('.update-card[data-state="error"]')
+  assert.match(await page.textContent('.update-card'), /Не удалось проверить обновления.*Сведения о новой версии пока недоступны/s)
+  await page.click('.update-card >> text=Закрыть')
+  await page.waitForSelector('.update-card', { state: 'detached' })
+
+  // на сервере та же или более старая версия
+  feed.version = '1.0.0'
+  await page.click('.version-line >> text=Проверить обновления')
+  await page.waitForSelector('.version-line:has-text("У вас последняя версия")')
+  assert.equal(await page.$('.update-card'), null)
+
+  // новая версия: плашка → «Обновить» → загрузка → «Перезапустить»
+  feed.version = '9.9.9'
+  await page.click('.version-line >> text=Проверить обновления')
+  await page.waitForSelector('.update-card:has-text("Доступна новая версия v9.9.9")')
+  await page.click('.update-card >> text=Обновить')
+  await page.waitForSelector('.update-card:has-text("Обновление v9.9.9 готово")', { timeout: 60_000 })
+  assert.ok(await page.$('.update-card >> text=Перезапустить'))
+  const pending = join(updaterCache, 'pending')
+  const downloaded = readdirSync(pending).find((n) => n.endsWith('.AppImage'))
+  assert.ok(downloaded, 'файл обновления скачан')
+  assert.equal(createHash('sha512').update(readFileSync(join(pending, downloaded))).digest('base64'), feedSha)
+  await page.click('.update-card >> text=Позже')
+  await page.waitForSelector('.update-card', { state: 'detached' })
+  assert.match(await page.textContent('.version-line'), /v9\.9\.9 загружена/)
 })
