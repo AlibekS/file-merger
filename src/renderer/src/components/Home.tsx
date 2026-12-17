@@ -1,5 +1,6 @@
 import { CompressIcon, MergeIcon, PdfWordIcon, SplitIcon, WordIcon } from '../icons'
-import type { ToolKind } from '../../../shared/types'
+import { VersionLine } from './Update'
+import type { ToolKind, UpdateInfo } from '../../../shared/types'
 
 export const TOOLS: { id: ToolKind; title: string; desc: string; Icon: typeof MergeIcon }[] = [
   {
@@ -34,7 +35,7 @@ export const TOOLS: { id: ToolKind; title: string; desc: string; Icon: typeof Me
   }
 ]
 
-export function Home({ onOpen }: { onOpen: (t: ToolKind) => void }) {
+export function Home({ onOpen, update }: { onOpen: (t: ToolKind) => void; update: UpdateInfo | null }) {
   return (
     <div className="home">
       <h1>Всё для работы с PDF</h1>
@@ -48,6 +49,7 @@ export function Home({ onOpen }: { onOpen: (t: ToolKind) => void }) {
           </button>
         ))}
       </div>
+      <VersionLine info={update} />
     </div>
   )
 }

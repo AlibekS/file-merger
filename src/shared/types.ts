@@ -181,6 +181,31 @@ export interface ToolsInfo {
 
 export type ThemeSetting = 'light' | 'dark' | 'auto'
 
+/**
+ * Как приложение обновляется: install — скачивает и ставит новую версию само (установленная версия для Windows);
+ * manual — только сообщает о новой версии и открывает страницу загрузки (portable-версия);
+ * none — проверка недоступна (режим разработки, macOS/Linux: релизы выпускаются только для Windows).
+ */
+export type UpdateMode = 'install' | 'manual' | 'none'
+
+export type UpdateState =
+  | { state: 'idle' }
+  | { state: 'checking'; manual: boolean }
+  | { state: 'latest'; checkedAt: number }
+  | { state: 'available'; version: string; manual: boolean }
+  | { state: 'downloading'; version: string; percent: number; transferred: number; total: number }
+  | { state: 'downloaded'; version: string }
+  | { state: 'installing'; version: string }
+  /** during: на каком шаге ошибка; manual — проверку запустил пользователь (иначе ошибку не показываем навязчиво). */
+  | { state: 'error'; message: string; during: 'check' | 'download' | 'install'; manual: boolean; version?: string }
+
+export interface UpdateInfo {
+  mode: UpdateMode
+  /** Текущая версия приложения. */
+  current: string
+  status: UpdateState
+}
+
 export interface PdfApi {
   /** process.platform: в Windows сравнение путей не учитывает регистр. */
   platform: string
@@ -214,6 +239,17 @@ export interface PdfApi {
    */
   onGlassFallback(cb: (fallback: boolean) => void): () => void
   getPathForFile(file: File): string
+  /** Версия приложения и состояние обновления. */
+  updateInfo(): Promise<UpdateInfo>
+  /** Проверяет наличие новой версии (manual — по кнопке «Проверить обновления»). */
+  checkForUpdates(manual?: boolean): Promise<void>
+  /** Скачивает найденное обновление (режим install). */
+  downloadUpdate(): Promise<void>
+  /** Перезапускает приложение и устанавливает скачанное обновление; busy — идёт обработка файлов. */
+  installUpdate(): Promise<'ok' | 'busy'>
+  /** Открывает страницу загрузки новой версии (режим manual). */
+  openReleasePage(): Promise<void>
+  onUpdateState(cb: (s: UpdateState) => void): () => void
   /** URL для чтения PDF в pdf.js (поддерживает Range-запросы). */
   fileUrl(path: string): string
 }

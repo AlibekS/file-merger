@@ -6,6 +6,7 @@ import { MergeView } from './views/MergeView'
 import { SplitView } from './views/SplitView'
 import { WordView } from './views/WordView'
 import { PdfWordView } from './views/PdfWordView'
+import { UpdateNotice, useUpdate } from './components/Update'
 import { usePersistent } from './persist'
 import type { ToolKind, ToolsInfo } from '../../shared/types'
 
@@ -24,6 +25,7 @@ export function App() {
   const [appearance, setAppearance] = usePersistent<Appearance>('appearance', { theme: 'auto', glass: false, depth: 50 })
   const [tool, setTool] = useState<ToolKind | null>(null)
   const [tools, setTools] = useState<ToolsInfo | null>(null)
+  const update = useUpdate()
   // В режиме «Авто» main-процесс ставит nativeTheme.themeSource = 'system',
   // поэтому media-запрос отражает реальную тему ОС и меняется вместе с ней.
   const systemDark = useSystemDark()
@@ -91,13 +93,14 @@ export function App() {
       </div>
       <Header value={appearance} onChange={setAppearance} />
       <main className="main">
-        {tool === null && <Home onOpen={setTool} />}
+        {tool === null && <Home onOpen={setTool} update={update} />}
         {tool === 'compress' && <CompressView onBack={() => setTool(null)} tools={tools} />}
         {tool === 'merge' && <MergeView onBack={() => setTool(null)} />}
         {tool === 'split' && <SplitView onBack={() => setTool(null)} />}
         {tool === 'word' && <WordView onBack={() => setTool(null)} tools={tools} />}
         {tool === 'pdf2word' && <PdfWordView onBack={() => setTool(null)} tools={tools} />}
       </main>
+      <UpdateNotice info={update} />
     </div>
   )
 }

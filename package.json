@@ -1,10 +1,14 @@
 {
   "name": "pdf-studio",
   "productName": "PDF Studio",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "description": "Локальное десктопное приложение для объединения, разделения, сжатия PDF и конвертации Word ⇄ PDF без лимитов",
   "main": "out/main/index.js",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/AlibekS/file-merger.git"
+  },
   "scripts": {
     "dev": "electron-vite dev",
     "build": "electron-vite build",
@@ -15,9 +19,11 @@
     "dist:win": "node scripts/check-win-engines.mjs && electron-vite build && electron-builder --win",
     "dist:mac": "electron-vite build && electron-builder --mac",
     "fetch:win-engines": "node scripts/fetch-win-engines.mjs",
-    "check:win-engines": "node scripts/check-win-engines.mjs"
+    "check:win-engines": "node scripts/check-win-engines.mjs",
+    "check:release-version": "node scripts/check-release-version.mjs"
   },
   "dependencies": {
+    "electron-updater": "^6.8.11",
     "pdf-lib": "1.17.1"
   },
   "devDependencies": {
@@ -125,6 +131,14 @@
       "artifactName": "PDF-Studio-Setup-${version}.${ext}"
     },
     "copyright": "PDF Studio",
+    "publish": [
+      {
+        "provider": "github",
+        "owner": "AlibekS",
+        "repo": "file-merger",
+        "releaseType": "release"
+      }
+    ],
     "portable": {
       "artifactName": "PDF-Studio-Portable-${version}.${ext}"
     }

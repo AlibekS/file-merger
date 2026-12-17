@@ -10,6 +10,7 @@ import { EXTENSIONS, isWordFile } from '../shared/formats'
 import { findTools } from './tools'
 import { startJob, cancelJob, concurrency, hasActiveJobs, onJobsIdle, abortAllJobs } from './jobs'
 import { run, runPool } from './proc'
+import { initUpdater } from './updater'
 import type { FileInfo, FileKind, JobRequest, ToolsInfo } from '../shared/types'
 
 const isMac = process.platform === 'darwin'
@@ -393,6 +394,7 @@ function registerIpc(): void {
 app.whenReady().then(() => {
   registerProtocol()
   registerIpc()
+  initUpdater(() => win)
   createWindow()
   // Скрытые окна конвертеров тоже входят в getAllWindows — проверяем именно главное окно.
   app.on('activate', () => {
