@@ -38,10 +38,10 @@ async function runJob(job) {
   )
 }
 
-async function inspect(paths, passwords = {}) {
+async function inspect(paths, passwords = {}, kind = 'pdf') {
   return page.evaluate(
-    async ({ paths, passwords }) => {
-      const entries = await window.pdf.resolvePaths(paths)
+    async ({ paths, passwords, kind }) => {
+      const entries = await window.pdf.resolvePaths(paths, kind)
       return new Promise((resolve) => {
         const infos = {}
         const off = window.pdf.onInfo((list) => {
@@ -54,7 +54,7 @@ async function inspect(paths, passwords = {}) {
         window.pdf.inspect(entries.map((e) => ({ id: e.id, path: e.path, password: passwords[e.name] })))
       })
     },
-    { paths, passwords }
+    { paths, passwords, kind }
   )
 }
 
@@ -72,9 +72,9 @@ after(async () => {
   await app?.close()
 })
 
-test('главный экран: три карточки', async () => {
+test('главный экран: четыре карточки', async () => {
   const titles = await page.$$eval('.tool-card h2', (els) => els.map((e) => e.textContent))
-  assert.deepEqual(titles, ['Объединить PDF', 'Разделить PDF', 'Сжать PDF'])
+  assert.deepEqual(titles, ['Объединить PDF', 'Разделить PDF', 'Сжать PDF', 'Word в PDF'])
 })
 
 test('анализ: страницы, пароль, повреждённый файл, папки', async () => {
@@ -236,4 +236,68 @@ test('прогноз по пробному сжатию точен (±35%)', asy
       assert.ok(Math.abs(predicted - actual) / actual < 0.35, `${name}/${preset}: ${predicted} vs ${actual}`)
     }
   }
+})
+
+const wfx = join(fx, 'word')
+const pdfInfo = (p) => execFileSync('qpdf', ['--json', '--json-key=pages', p]).toString()
+const pageBoxes = (p) => {
+  const out = execFileSync('gs', ['-q', '-dNODISPLAY', '-dNOSAFER', '-c', `(${p}) (r) file runpdfbegin 1 1 pdfpagecount { pdfgetpage /MediaBox pget pop == } for quit`]).toString()
+  return out.trim().split(/\n/).map((l) => l.replace(/[\[\]]/g, '').trim().split(/\s+/).map(Number))
+}
+
+test('Word в PDF: поиск документов и проверка файлов', async () => {
+  const res = await inspect([wfx], {}, 'word')
+  const by = Object.fromEntries(res.map((r) => [r.path.replace(wfx + '/', ''), r.info]))
+  assert.deepEqual(Object.keys(by).sort(), ['broken.docx', 'letter.rtf', 'locked.docx', 'report.docx', 'sub/short.docx'])
+  assert.ok(!by['report.docx'].error)
+  assert.match(by['broken.docx'].error, /повреждён/)
+  assert.match(by['locked.docx'].error, /паролем/)
+  const tools = await page.evaluate(() => window.pdf.tools())
+  assert.equal(tools.msWord, false)
+  assert.ok(tools.libreoffice, 'LibreOffice найден')
+})
+
+test('Word в PDF: LibreOffice', async () => {
+  const list = await inspect([join(wfx, 'report.docx'), join(wfx, 'letter.rtf'), join(wfx, 'sub/short.docx')], {}, 'word')
+  const dir = join(outDir, 'word-lo')
+  const { files, job } = await runJob({ kind: 'word', engine: 'libreoffice', output: { mode: 'folder', dir }, files: list.map((e) => jf(e)) })
+  assert.equal(job.done, 3)
+  for (const e of list) assert.equal(files[e.id].status, 'done', `${e.name}: ${files[e.id].message ?? ''}`)
+  const report = files[list[0].id].outputPath
+  assert.equal(report, join(dir, 'report.pdf'))
+  assert.ok(pages(report) >= 4, `страниц: ${pages(report)}`)
+  assert.equal(pages(join(dir, 'letter.pdf')), 1)
+  const boxes = pageBoxes(report)
+  assert.ok(boxes.at(-1)[2] > boxes.at(-1)[3], 'последняя страница альбомная')
+  assert.ok(boxes[0][2] < boxes[0][3], 'первая страница книжная')
+  assert.ok(!readdirSync(dir).some((n) => n.startsWith('.pdfstudio')), 'временные файлы убраны')
+
+  // В исходную папку: рядом с документом, существующий PDF не перезаписывается.
+  const src = join(outDir, 'word-src')
+  mkdirSync(src, { recursive: true })
+  execFileSync('cp', [join(wfx, 'sub/short.docx'), join(src, 'short.docx')])
+  const [e] = await inspect([join(src, 'short.docx')], {}, 'word')
+  const r1 = await runJob({ kind: 'word', engine: 'libreoffice', output: { mode: 'source' }, files: [jf(e)] })
+  const r2 = await runJob({ kind: 'word', engine: 'libreoffice', output: { mode: 'source' }, files: [jf(e)] })
+  assert.equal(r1.files[e.id].outputPath, join(src, 'short.pdf'))
+  assert.equal(r2.files[e.id].outputPath, join(src, 'short (2).pdf'))
+})
+
+test('Word в PDF: встроенный движок', async () => {
+  const [report, rtf] = await inspect([join(wfx, 'report.docx'), join(wfx, 'letter.rtf')], {}, 'word')
+  const dir = join(outDir, 'word-builtin')
+  const { files } = await runJob({ kind: 'word', engine: 'builtin', output: { mode: 'folder', dir }, files: [jf(report), jf(rtf)] })
+  assert.equal(files[report.id].status, 'done', files[report.id].message)
+  assert.equal(files[rtf.id].status, 'error')
+  const out = files[report.id].outputPath
+  const n = pages(out)
+  assert.ok(n >= 5 && n <= 12, `страниц: ${n}`)
+  const boxes = pageBoxes(out)
+  // шаблон python-docx — формат Letter
+  assert.ok(Math.abs(boxes[0][2] - 612) < 3 && Math.abs(boxes[0][3] - 792) < 3, `Letter: ${boxes[0]}`)
+  assert.ok(boxes.at(-1)[2] > boxes.at(-1)[3], 'последняя страница альбомная')
+  const text = execFileSync('gs', ['-q', '-dNOPAUSE', '-dBATCH', '-sDEVICE=txtwrite', '-sOutputFile=-', out]).toString()
+  assert.match(text, /Отчёт о проверке конвертации/)
+  assert.match(text, /Позиция 80/)
+  assert.match(text, /Альбомная страница/)
 })

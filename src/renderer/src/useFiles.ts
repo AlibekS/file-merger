@@ -1,7 +1,7 @@
 // Состояние списка файлов инструмента: добавление, анализ, пароли, порядок, прогресс.
 
 import { useCallback, useEffect, useMemo, useReducer, useRef } from 'react'
-import type { CompressPreset, FileEntry, FileInfo, FileProgress, FileStatus } from '../../shared/types'
+import type { CompressPreset, FileEntry, FileInfo, FileKind, FileProgress, FileStatus } from '../../shared/types'
 
 export interface Item extends FileEntry {
   info?: FileInfo
@@ -132,7 +132,7 @@ function reducer(state: State, a: Action): State {
   }
 }
 
-export function useFiles() {
+export function useFiles(kind: FileKind = 'pdf') {
   const [state, dispatch] = useReducer(reducer, { order: [], items: {} })
   const stateRef = useRef(state)
   stateRef.current = state
@@ -150,13 +150,13 @@ export function useFiles() {
 
   const addPaths = useCallback(async (paths: string[]) => {
     if (!paths.length) return 0
-    const entries = await window.pdf.resolvePaths(paths)
+    const entries = await window.pdf.resolvePaths(paths, kind)
     const known = new Set(stateRef.current.order.map((id) => stateRef.current.items[id].path))
     const fresh = entries.filter((e) => !known.has(e.path))
     dispatch({ type: 'add', entries: fresh })
     if (fresh.length) void window.pdf.inspect(fresh.map((e) => ({ id: e.id, path: e.path })))
     return fresh.length
-  }, [])
+  }, [kind])
 
   const setPassword = useCallback((id: string, password: string) => {
     const it = stateRef.current.items[id]

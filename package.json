@@ -24,6 +24,7 @@
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.0",
+    "docx-preview": "0.4.1",
     "electron": "^39.8.10",
     "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",

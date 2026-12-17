@@ -4,12 +4,14 @@ import { release as osRelease } from 'node:os'
 import { createReadStream } from 'node:fs'
 import { stat } from 'node:fs/promises'
 import { Readable } from 'node:stream'
-import { collectPdfs } from './fsutil'
+import { collectFiles } from './fsutil'
 import { inspect, sampleRatios } from './engine'
+import { cleanupLibreOfficeProfiles, findLibreOffice, hasMsWord, inspectDocument } from './word'
+import { EXTENSIONS, isWordFile } from '../shared/formats'
 import { findTools } from './tools'
 import { startJob, cancelJob, concurrency, hasActiveJobs, onJobsIdle, abortAllJobs } from './jobs'
 import { runPool } from './proc'
-import type { FileInfo, JobRequest, ToolsInfo } from '../shared/types'
+import type { FileInfo, FileKind, JobRequest, ToolsInfo } from '../shared/types'
 
 const isMac = process.platform === 'darwin'
 const isWin = process.platform === 'win32'
@@ -149,22 +151,27 @@ function registerProtocol(): void {
 }
 
 function registerIpc(): void {
-  ipcMain.handle('app:tools', (): ToolsInfo => {
+  ipcMain.handle('app:tools', async (): Promise<ToolsInfo> => {
     const t = findTools()
     return {
       platform: process.platform,
       ghostscript: t.gs,
       qpdf: t.qpdf,
       nativeGlass: supportsNativeGlass(),
-      cpus: concurrency()
+      cpus: concurrency(),
+      msWord: await hasMsWord(),
+      libreoffice: findLibreOffice()
     }
   })
 
-  ipcMain.handle('dialog:files', async () => {
+  ipcMain.handle('dialog:files', async (_e, kind: FileKind = 'pdf') => {
+    const word = kind === 'word'
+    const exts = EXTENSIONS[word ? 'word' : 'pdf']
     const r = await dialog.showOpenDialog(win!, {
-      title: 'Выберите PDF файлы',
+      title: word ? 'Выберите документы Word' : 'Выберите PDF файлы',
       properties: ['openFile', 'multiSelections'],
-      filters: [{ name: 'PDF', extensions: ['pdf', 'PDF'] }]
+      // На Linux фильтр чувствителен к регистру — добавляем и заглавные расширения.
+      filters: [{ name: word ? 'Документы Word' : 'PDF', extensions: [...exts, ...exts.map((x) => x.toUpperCase())] }]
     })
     return r.canceled ? [] : r.filePaths
   })
@@ -177,8 +184,8 @@ function registerIpc(): void {
     return r.canceled ? null : r.filePaths[0]
   })
 
-  ipcMain.handle('files:resolve', async (_e, paths: string[]) => {
-    const entries = await collectPdfs(paths.map((p) => resolvePath(p)))
+  ipcMain.handle('files:resolve', async (_e, paths: string[], kind: FileKind = 'pdf') => {
+    const entries = await collectFiles(paths.map((p) => resolvePath(p)), kind)
     for (const f of entries) allowedFiles.add(f.path)
     return entries
   })
@@ -196,7 +203,7 @@ function registerIpc(): void {
     void runPool(files, concurrency() * 2, async (f) => {
       let info: FileInfo
       try {
-        info = await inspect(f.id, f.path, f.password)
+        info = isWordFile(f.path) ? await inspectDocument(f.id, f.path) : await inspect(f.id, f.path, f.password)
       } catch (err) {
         info = { id: f.id, pages: null, needsPassword: false, error: (err as Error).message }
       }
@@ -261,6 +268,9 @@ app.whenReady().then(() => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow()
   })
 })
+
+// Временные профили LibreOffice больше не нужны.
+app.on('will-quit', cleanupLibreOfficeProfiles)
 
 app.on('window-all-closed', () => {
   if (!isMac) app.quit()

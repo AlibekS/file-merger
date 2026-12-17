@@ -17,6 +17,7 @@ function Arrow({ x1, y1, x2, y2 }: { x1: number; y1: number; x2: number; y2: num
 }
 
 const CORAL = '#EF6A4C'
+const WORD_BLUE = '#2B6CD8'
 const CORAL_2 = '#F37E5F'
 const GREEN = '#8CC152'
 
@@ -58,6 +59,26 @@ export function CompressIcon(props: P) {
       <Arrow x1={47} y1={9} x2={38.5} y2={17.5} />
       <Arrow x1={9} y1={47} x2={17.5} y2={38.5} />
       <Arrow x1={47} y1={47} x2={38.5} y2={38.5} />
+    </svg>
+  )
+}
+
+/** Word в PDF: синий документ «W» переходит в коралловый PDF. */
+export function WordIcon(props: P) {
+  return (
+    <svg viewBox="0 0 56 56" aria-hidden {...props}>
+      <rect x="2" y="2" width="30" height="30" rx="4.5" fill={WORD_BLUE} />
+      <rect x="24" y="24" width="30" height="30" rx="4.5" fill={CORAL_2} />
+      <line x1="25" y1="31" x2="31" y2="25" stroke="#fff" strokeWidth="1.6" strokeDasharray="1.6 2.4" strokeLinecap="round" />
+      <path
+        d="M8.5 10l3 11 3.5-9 3.5 9 3-11"
+        fill="none"
+        stroke="#fff"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+      <Arrow x1={33} y1={39} x2={46} y2={39} />
     </svg>
   )
 }
@@ -157,16 +178,25 @@ export const Icon = {
   )
 }
 
-/** Иконка файла PDF для строк списка. */
-export function PdfFileIcon({ status }: { status?: 'ok' | 'err' | 'lock' }) {
-  const color = status === 'err' ? '#E5484D' : status === 'lock' ? '#E8A33D' : '#EF6A4C'
+/** Иконка файла для строк списка: PDF (коралловая) или документ Word (синяя). */
+export function PdfFileIcon({ status, label = 'PDF' }: { status?: 'ok' | 'err' | 'lock'; label?: string }) {
+  const base = label === 'PDF' ? CORAL : WORD_BLUE
+  const color = status === 'err' ? '#E5484D' : status === 'lock' ? '#E8A33D' : base
   return (
     <svg viewBox="0 0 34 40" aria-hidden>
       <path d="M4 1h18l11 11v25a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V3a2 2 0 0 1 2-2z" fill="var(--surface-2)" stroke="var(--border-strong)" />
       <path d="M22 1v9a2 2 0 0 0 2 2h9" fill="none" stroke="var(--border-strong)" />
       <rect x="0" y="21" width="24" height="12" rx="3" fill={color} />
-      <text x="12" y="30" textAnchor="middle" fontSize="8" fontWeight="800" fill="#fff" fontFamily="system-ui, sans-serif">
-        PDF
+      <text
+        x="12"
+        y="30"
+        textAnchor="middle"
+        fontSize={label.length > 3 ? 6.4 : 8}
+        fontWeight="800"
+        fill="#fff"
+        fontFamily="system-ui, sans-serif"
+      >
+        {label}
       </text>
     </svg>
   )

@@ -9,9 +9,9 @@ function subscribe<T>(channel: string, cb: (v: T) => void): () => void {
 
 const api: PdfApi = {
   tools: () => ipcRenderer.invoke('app:tools'),
-  pickFiles: () => ipcRenderer.invoke('dialog:files'),
+  pickFiles: (kind) => ipcRenderer.invoke('dialog:files', kind),
   pickFolder: () => ipcRenderer.invoke('dialog:folder'),
-  resolvePaths: (paths) => ipcRenderer.invoke('files:resolve', paths),
+  resolvePaths: (paths, kind) => ipcRenderer.invoke('files:resolve', paths, kind),
   inspect: (files) => ipcRenderer.invoke('files:inspect', files),
   onInfo: (cb) => subscribe('files:info', cb),
   sample: (files) => ipcRenderer.invoke('files:sample', files),

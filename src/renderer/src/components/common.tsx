@@ -1,7 +1,8 @@
 import { useEffect, useState, type ReactNode } from 'react'
 import { Icon, PdfFileIcon } from '../icons'
 import type { FilesApi, Item } from '../useFiles'
-import type { JobProgress, OutputTarget } from '../../../shared/types'
+import type { FileKind, JobProgress, OutputTarget } from '../../../shared/types'
+import { extOf } from '../../../shared/formats'
 import { formatBytes } from '../../../shared/estimate'
 
 /** Перетаскивание файлов и папок на всё окно. */
@@ -49,18 +50,47 @@ export function useWindowDrop(onPaths: (paths: string[]) => void, enabled: boole
   return over
 }
 
-export function DropOverlay() {
+export function DropOverlay({ kind = 'pdf' }: { kind?: FileKind }) {
   return (
     <div className="drop-overlay">
       <div>
         Отпустите, чтобы добавить
-        <small>PDF файлы или целые папки — все PDF внутри будут найдены</small>
+        <small>
+          {kind === 'word'
+            ? 'Документы Word или целые папки — все документы внутри будут найдены'
+            : 'PDF файлы или целые папки — все PDF внутри будут найдены'}
+        </small>
       </div>
     </div>
   )
 }
 
-export function EmptyState({ icon, onPick, multiple = true }: { icon: ReactNode; onPick: () => void; multiple?: boolean }) {
+export function EmptyState({
+  icon,
+  onPick,
+  multiple = true,
+  kind = 'pdf'
+}: {
+  icon: ReactNode
+  onPick: () => void
+  multiple?: boolean
+  kind?: FileKind
+}) {
+  if (kind === 'word') {
+    return (
+      <div className="empty">
+        <div className="big-ico">{icon}</div>
+        <h3>Перетащите документы Word сюда</h3>
+        <p>
+          Или выберите их в проводнике: .docx, .doc, .rtf, .odt. Можно перетащить папку — все документы внутри будут
+          добавлены. Каждый документ станет отдельным PDF.
+        </p>
+        <button className="btn primary" onClick={onPick}>
+          <Icon.Folder /> Выбрать документы Word
+        </button>
+      </div>
+    )
+  }
   return (
     <div className="empty">
       <div className="big-ico">{icon}</div>
@@ -116,9 +146,10 @@ export function plural(n: number, one: string, few: string, many: string): strin
 
 export function FileIco({ item }: { item: Item }) {
   const s = item.status === 'error' ? 'err' : item.status === 'locked' ? 'lock' : 'ok'
+  const ext = extOf(item.name)
   return (
     <div className="file-ico">
-      <PdfFileIcon status={s} />
+      <PdfFileIcon status={s} label={ext === 'pdf' || !ext ? 'PDF' : ext.toUpperCase().slice(0, 4)} />
     </div>
   )
 }

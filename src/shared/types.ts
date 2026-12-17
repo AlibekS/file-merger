@@ -1,6 +1,10 @@
 // Типы, общие для main-процесса, preload и интерфейса.
 
-export type ToolKind = 'merge' | 'split' | 'compress'
+export type ToolKind = 'merge' | 'split' | 'compress' | 'word'
+/** Какие файлы принимает инструмент. */
+export type FileKind = 'pdf' | 'word'
+/** Движок конвертации Word → PDF. */
+export type WordEngine = 'word' | 'libreoffice' | 'builtin'
 export type CompressPreset = 'light' | 'medium' | 'ultra'
 export type OutputMode = 'folder' | 'source'
 
@@ -109,7 +113,14 @@ export interface SplitJob {
   output: OutputTarget
 }
 
-export type JobRequest = CompressJob | MergeJob | SplitJob
+export interface ConvertJob {
+  kind: 'word'
+  files: JobFile[]
+  engine: WordEngine
+  output: OutputTarget
+}
+
+export type JobRequest = CompressJob | MergeJob | SplitJob | ConvertJob
 
 export interface FileProgress {
   jobId: string
@@ -142,16 +153,20 @@ export interface ToolsInfo {
   qpdf: string | null
   nativeGlass: boolean
   cpus: number
+  /** Установлен Microsoft Word (только Windows): конвертация через него. */
+  msWord: boolean
+  /** Путь к LibreOffice (soffice), если найден. */
+  libreoffice: string | null
 }
 
 export type ThemeSetting = 'light' | 'dark' | 'auto'
 
 export interface PdfApi {
   tools(): Promise<ToolsInfo>
-  pickFiles(): Promise<string[]>
+  pickFiles(kind?: FileKind): Promise<string[]>
   pickFolder(): Promise<string | null>
-  /** Разворачивает папки рекурсивно, отбрасывает не-PDF. */
-  resolvePaths(paths: string[]): Promise<FileEntry[]>
+  /** Разворачивает папки рекурсивно, отбрасывает файлы не того типа (по умолчанию — не-PDF). */
+  resolvePaths(paths: string[], kind?: FileKind): Promise<FileEntry[]>
   /** Анализирует файлы; результаты приходят пачками через onInfo. */
   inspect(files: { id: string; path: string; password?: string }[]): Promise<void>
   onInfo(cb: (infos: FileInfo[]) => void): () => void
