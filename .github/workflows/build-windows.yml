@@ -35,15 +35,31 @@ jobs:
             tag_arg="--tag $GITHUB_REF_NAME"
           else
             tag_arg=""
+            # Тег уже есть: либо версия выпущена (ошибка), либо прошлая сборка оборвалась на публикации —
+            # тогда её можно запустить снова, но только для того же коммита.
             if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
-              echo "::error::Релиз $tag уже выпущен. Увеличьте версию: npm version patch && git push --follow-tags"
-              exit 1
+              tag_sha=$(git rev-parse "$tag^{commit}")
+              if [ "$tag_sha" != "$GITHUB_SHA" ]; then
+                echo "::error::Тег $tag уже указывает на другой коммит ($tag_sha). Увеличьте версию: npm version patch && git push --follow-tags"
+                exit 1
+              fi
+              assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '[.assets[].name] | join(" ")' 2>/dev/null || true)
+              if [ "$GITHUB_RUN_ATTEMPT" = "1" ] && echo " $assets " | grep -q " latest.yml "; then
+                echo "::error::Релиз $tag уже выпущен. Увеличьте версию: npm version patch && git push --follow-tags"
+                exit 1
+              fi
+              echo "::notice::Релиз $tag не завершён (или это перезапуск сборки) — собираем и публикуем заново"
             fi
           fi
-          # последний опубликованный релиз, кроме собираемого (на случай перезапуска сборки)
-          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=20" \
-            --jq "[.[] | select(.draft | not) | select(.prerelease | not) | select(.tag_name != \"$tag\")][0].tag_name // empty")
-          node scripts/check-release-version.mjs $tag_arg ${latest:+--latest "$latest"}
+          # опубликованные релизы, кроме собираемого: версия должна быть больше наибольшей из них
+          released=""
+          for page in 1 2 3 4 5; do
+            chunk=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100&page=$page" \
+              --jq "[.[] | select(.draft | not) | select(.prerelease | not) | select(.tag_name != \"$tag\") | .tag_name] | join(\" \")")
+            [ -z "$chunk" ] && break
+            released="$released $chunk"
+          done
+          node scripts/check-release-version.mjs $tag_arg --released "$released"
 
       - uses: actions/setup-node@v4
         with:

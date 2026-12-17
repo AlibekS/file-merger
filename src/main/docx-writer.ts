@@ -147,7 +147,9 @@ function paragraphXml(p: PdfParagraph, sect: string): string {
   let ind = ''
   if (p.indent > 0.5 || Math.abs(p.firstLine) > 0.5) {
     const fl = p.firstLine >= 0 ? `w:firstLine="${twip(p.firstLine)}"` : `w:hanging="${twip(-p.firstLine)}"`
-    ind = `<w:ind w:left="${twip(p.indent + Math.max(0, -p.firstLine))}" ${fl}/>`
+    // indent — отступ основных строк абзаца (w:left), первая строка ставится на left − hanging.
+    // К left добавляется только та часть выступа, что ушла бы левее поля страницы.
+    ind = `<w:ind w:left="${twip(p.indent + Math.max(0, -p.firstLine - p.indent))}" ${fl}/>`
   }
   const jc = p.align === 'left' ? '' : `<w:jc w:val="${p.align}"/>`
   return `<w:p>${paragraphProps(p.spaceBefore, ind + jc, sect)}${p.runs.map(runXml).join('')}</w:p>`

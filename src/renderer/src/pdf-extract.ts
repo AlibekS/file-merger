@@ -65,7 +65,33 @@ const KNOWN_FONTS: [RegExp, string][] = [
 
 const fontCache = new Map<string, FontInfo>()
 
-function fontInfo(page: pdfjs.PDFPageProxy, fontName: string, style: { fontFamily?: string } | undefined): FontInfo {
+type FontObj = {
+  name?: string
+  bold?: boolean
+  black?: boolean
+  italic?: boolean
+  isMonospace?: boolean
+  isSerifFont?: boolean
+}
+
+/** Сколько ждать, пока pdf.js передаст шрифт в главный поток. */
+const FONT_WAIT_MS = 5_000
+
+/**
+ * Дожидается шрифтов страницы. Без page.render() pdf.js привязывает шрифты к commonObjs асинхронно,
+ * и getTextContent() может вернуться раньше, — тогда имя шрифта (а с ним жирный и курсив) неизвестно.
+ */
+async function loadFonts(page: pdfjs.PDFPageProxy, names: Iterable<string>): Promise<Map<string, FontObj | null>> {
+  const out = new Map<string, FontObj | null>()
+  await Promise.all(
+    [...new Set(names)]
+      .filter((n) => n && !fontCache.has(n))
+      .map(async (n) => out.set(n, (await getObj(page, n, FONT_WAIT_MS)) as FontObj | null))
+  )
+  return out
+}
+
+function fontInfo(fontName: string, f: FontObj | null | undefined, style: { fontFamily?: string } | undefined): FontInfo {
   const cached = fontCache.get(fontName)
   if (cached) return cached
   let name = ''
@@ -73,24 +99,12 @@ function fontInfo(page: pdfjs.PDFPageProxy, fontName: string, style: { fontFamil
   let italic = false
   let mono = style?.fontFamily === 'monospace'
   let serif = style?.fontFamily === 'serif'
-  try {
-    if (page.commonObjs.has(fontName)) {
-      const f = page.commonObjs.get(fontName) as {
-        name?: string
-        bold?: boolean
-        black?: boolean
-        italic?: boolean
-        isMonospace?: boolean
-        isSerifFont?: boolean
-      }
-      name = f.name ?? ''
-      bold = !!(f.bold || f.black)
-      italic = !!f.italic
-      mono ||= !!f.isMonospace
-      serif ||= !!f.isSerifFont
-    }
-  } catch {
-    /* шрифт ещё не загружен — останутся данные стиля */
+  if (f) {
+    name = f.name ?? ''
+    bold = !!(f.bold || f.black)
+    italic = !!f.italic
+    mono ||= !!f.isMonospace
+    serif ||= !!f.isSerifFont
   }
   // «ABCDEF+Arial-BoldItalicMT» → «Arial-BoldItalicMT»
   const clean = name.replace(/^[A-Z]{6}\+/, '')
@@ -99,7 +113,9 @@ function fontInfo(page: pdfjs.PDFPageProxy, fontName: string, style: { fontFamil
   let family = KNOWN_FONTS.find(([re]) => re.test(clean))?.[1]
   if (!family) family = mono ? 'Courier New' : serif ? 'Times New Roman' : 'Arial'
   const info = { family, bold, italic }
-  fontCache.set(fontName, info)
+  // Запоминаем только настоящий шрифт: запасной вариант не должен навсегда отнять жирный и курсив
+  // у остальных страниц, где шрифт успеет загрузиться.
+  if (f) fontCache.set(fontName, info)
   return info
 }
 
@@ -123,7 +139,8 @@ interface Line {
   size: number
 }
 
-const BULLET = /^\s*([•◦▪▫‣⁃●○■□–—-]|\d{1,3}[.)]|[a-zа-я][.)])\s/i
+/** Маркер списка в начале строки. Значок может стоять отдельным фрагментом, без пробела в тексте. */
+const BULLET = /^\s*([•◦▪▫‣⁃●○■□]|([–—-]|\d{1,3}[.)]|[a-zа-я][.)])\s)/i
 const SENTENCE_END = /[.!?:;…»"”)]\s*$/
 
 function groupLines(items: Item[]): Line[] {
@@ -196,6 +213,8 @@ function buildParagraphs(lines: Line[]): { paragraphs: PdfParagraph[]; left: num
       else if (Math.abs(line.size - prev.size) > 0.15 * prev.size) breakBefore = true
       else if (BULLET.test(text)) breakBefore = true
       else if (prevShort && SENTENCE_END.test(prevText)) breakBefore = true
+      // перенос строки пункта списка: текст продолжается правее маркера — это не новый абзац
+      else if (BULLET.test(prevText) && line.x > prev.x && line.x - prev.x <= 4 * line.size) breakBefore = false
       else if (line.x > prev.x + 1.2 * line.size && !prevShort) breakBefore = true // красная строка нового абзаца
       else if (Math.abs(line.x - prev.x) > 1.2 * line.size && groups[groups.length - 1].length > 1 && line.x > prev.x) breakBefore = true
     }
@@ -264,10 +283,10 @@ type ImgData = {
   bitmap?: ImageBitmap
 }
 
-function getObj(page: pdfjs.PDFPageProxy, id: string): Promise<unknown> {
+function getObj(page: pdfjs.PDFPageProxy, id: string, timeoutMs = 10_000): Promise<unknown> {
   const store = id.startsWith('g_') ? page.commonObjs : page.objs
   return new Promise((resolve) => {
-    const t = setTimeout(() => resolve(null), 10_000)
+    const t = setTimeout(() => resolve(null), timeoutMs)
     try {
       store.get(id, (v: unknown) => {
         clearTimeout(t)
@@ -446,6 +465,10 @@ async function extractPage(n: number): Promise<PdfPageModel> {
     const ops = await page.getOperatorList({ annotationMode: pdfjs.AnnotationMode.DISABLE })
     const content = await page.getTextContent()
     const styles = content.styles as Record<string, { fontFamily?: string }>
+    const fonts = await loadFonts(
+      page,
+      content.items.map((raw) => ('fontName' in raw ? raw.fontName : ''))
+    )
 
     const items: Item[] = []
     let chars = 0
@@ -459,12 +482,24 @@ async function extractPage(n: number): Promise<PdfPageModel> {
       if (!text.trim() && !items.length) continue
       chars += text.trim().length
       const scaleX = Math.hypot(m[0], m[1]) / Math.max(1e-6, Math.hypot(raw.transform[0], raw.transform[1]))
-      items.push({ text, x: m[4], y: m[5], w: raw.width * scaleX, size, font: fontInfo(page, raw.fontName, styles[raw.fontName]) })
+      items.push({ text, x: m[4], y: m[5], w: raw.width * scaleX, size, font: fontInfo(raw.fontName, fonts.get(raw.fontName), styles[raw.fontName]) })
     }
 
     const { images, paths, repeats } = findImages(ops, viewport)
     const pageArea = width * height
-    const coverImage = images.find((im) => im.width * im.height > pageArea * 0.75)
+    // Рисунок почти на всю страницу, под которым лежит почти весь текст, — фон скана с текстовым
+    // слоем (OCR): текст переносится, картинка — нет. Крупная схема с подписью рядом остаётся.
+    const coverImage = images.find((im) => {
+      if (im.width * im.height <= pageArea * 0.75 || chars < 20) return false
+      let inside = 0
+      for (const it of items) {
+        const n = it.text.trim().length
+        const cx = it.x + it.w / 2
+        const cy = it.y - it.size / 3
+        if (n && cx >= im.left && cx <= im.left + im.width && cy >= im.top && cy <= im.top + im.height) inside += n
+      }
+      return inside >= chars * 0.8
+    })
     const margins = { top: 36, right: 36, bottom: 36, left: 36 }
 
     // Страница без текста, но с рисунком (скан, схема) или с сотнями фрагментов — сохраняем целиком картинкой.
@@ -480,7 +515,7 @@ async function extractPage(n: number): Promise<PdfPageModel> {
 
     // Изображения (кроме фона на всю страницу у отсканированных документов с текстовым слоем).
     for (const im of images) {
-      if (im === coverImage && chars >= 20) continue
+      if (im === coverImage) continue
       const obj = im.inline ?? (im.id ? await getObj(page, im.id) : null)
       if (!obj) continue
       const [nw, nh] = naturalSize(obj)

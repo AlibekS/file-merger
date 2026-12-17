@@ -1476,6 +1476,14 @@ input[type='range']::-webkit-slider-thumb {
 
 /* ───────────────────────── Обновление приложения ───────────────────────── */
 
+/* Ссылки «Проверить обновления», «Обновить»: спокойный зелёный, контрастный в обеих темах */
+:root {
+  --link-green: #1f8a52;
+}
+:root[data-theme='dark'] {
+  --link-green: #4cc38a;
+}
+
 .update-card {
   position: fixed;
   right: 20px;
@@ -1532,7 +1540,7 @@ input[type='range']::-webkit-slider-thumb {
   padding: 0;
   background: none;
   font: inherit;
-  color: var(--coral);
+  color: var(--link-green);
   cursor: pointer;
   text-decoration: underline;
   text-underline-offset: 2px;
@@ -1542,7 +1550,7 @@ input[type='range']::-webkit-slider-thumb {
   text-decoration-color: currentColor;
 }
 .link-btn:focus-visible {
-  outline: 2px solid var(--coral);
+  outline: 2px solid var(--link-green);
   outline-offset: 2px;
   border-radius: 3px;
 }

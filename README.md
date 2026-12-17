@@ -114,7 +114,7 @@ GitHub Actions (workflow «Windows installer») собирает установ�
 | Операция | Основной движок | Резерв без внешних программ |
 | --- | --- | --- |
 | Сжатие «Средняя», «Ультра» | Ghostscript (ресэмплинг 150 / 90 DPI, JPEG ~78% / ~50%, CCITT для ч/б) + qpdf (object streams) | — |
-| Сжатие «Лёгкая» | Ghostscript без потерь + qpdf | pdf-lib (пересохранение с object streams) |
+| Сжатие «Лёгкая» | qpdf: только структурная оптимизация без потерь (object streams, сжатие потоков); Ghostscript не используется, чтобы не повредить формы, вложения и подписи | pdf-lib (пересохранение с object streams) |
 | Объединение, разделение | qpdf (потоково, мгновенно, без перекодирования) | pdf-lib в фоновом потоке |
 | Пароли | qpdf / Ghostscript | — |
 | Word в PDF | Microsoft Word (Windows, через COM — вёрстка один в один) или LibreOffice | встроенный: docx-preview + печать Chromium (только `.docx`, упрощённое оформление) |
@@ -123,14 +123,14 @@ GitHub Actions (workflow «Windows installer») собирает установ�
 Word и LibreOffice не встраиваются в сборку — используются установленные на компьютере. Если есть
 оба, по умолчанию выбирается Word; движок можно сменить на экране «Word в PDF». LibreOffice ищется так:
 `PDFSTUDIO_SOFFICE` → стандартные пути установки → `PATH`. Документы с паролем нужно сначала открыть
-в Word и снять пароль (для «PDF в Word» пароль вводится прямо в строке файла). Если Word завис на
+в Word и снять пароль (для «PDF в Word» пароль вводится прямо в строке файла; PDF с одним паролем владельца —
+запретом копирования и редактирования — перед передачей в Word и LibreOffice расшифровываются автоматически). Если Word завис на
 скрытом окне (активация Office, недоступный сетевой шаблон), документ завершается ошибкой по таймауту, а Word перезапускается;
 «Отменить» прерывает и текущий документ. Для импорта PDF в LibreOffice на Linux нужен пакет `libreoffice-draw`. Бесплатный LibreOffice: [libreoffice.org](https://www.libreoffice.org/download/download/),
 `brew install --cask libreoffice` (macOS), `sudo apt install libreoffice-writer` (Linux).
 
 Приложение ищет движки так: переменные `PDFSTUDIO_GS` / `PDFSTUDIO_QPDF` → встроенные в сборку
 (`resources/bin`, см. [resources/bin/README.md](resources/bin/README.md)) → стандартные пути установки → `PATH`.
-Статус движков показан на главном экране.
 
 Установка движков, если они не встроены в сборку:
 

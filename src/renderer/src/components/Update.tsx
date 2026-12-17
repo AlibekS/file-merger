@@ -22,17 +22,39 @@ function versionLabel(v: string): string {
 }
 
 /**
+ * Что именно пользователь скрыл. Сравнивать сами объекты состояния нельзя: во время загрузки каждое
+ * событие прогресса приходит новым объектом, и скрытая плашка тут же появлялась бы снова.
+ */
+function noticeKey(s: UpdateState): string {
+  switch (s.state) {
+    case 'available':
+    case 'downloading':
+    case 'downloaded':
+    case 'installing':
+      return `${s.state}:${s.version}`
+    case 'error':
+      return `error:${s.during}:${s.version ?? ''}:${s.message}`
+    default:
+      return s.state
+  }
+}
+
+/**
  * Плашка в углу окна: найдена новая версия, идёт загрузка, обновление готово к установке.
  * «Позже» скрывает её до следующего события (повторная проверка, конец загрузки).
  */
 export function UpdateNotice({ info }: { info: UpdateInfo | null }) {
   const status = info?.status
-  const [dismissed, setDismissed] = useState<UpdateState | null>(null)
+  const [dismissed, setDismissed] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   useEffect(() => setBusy(false), [status?.state])
+  // Новая проверка (по кнопке или плановая) снова показывает найденную версию.
+  useEffect(() => {
+    if (status?.state === 'checking') setDismissed(null)
+  }, [status?.state])
 
-  if (!info || !status || info.mode === 'none' || status === dismissed) return null
-  const later = () => setDismissed(status)
+  if (!info || !status || info.mode === 'none' || noticeKey(status) === dismissed) return null
+  const later = () => setDismissed(noticeKey(status))
   const install = async () => {
     setBusy((await window.pdf.installUpdate()) === 'busy')
   }
@@ -136,6 +158,9 @@ export function UpdateNotice({ info }: { info: UpdateInfo | null }) {
 
 /** Строка на главном экране: версия и кнопка «Проверить обновления». */
 export function VersionLine({ info }: { info: UpdateInfo | null }) {
+  const [busy, setBusy] = useState(false)
+  const state = info?.status.state
+  useEffect(() => setBusy(false), [state])
   if (!info) return null
   const { status, mode } = info
   let note: React.ReactNode = null
@@ -170,9 +195,9 @@ export function VersionLine({ info }: { info: UpdateInfo | null }) {
       action = null
       break
     case 'downloaded':
-      note = `${versionLabel(status.version)} загружена`
+      note = busy ? 'Дождитесь окончания обработки файлов' : `${versionLabel(status.version)} загружена`
       action = (
-        <button className="link-btn" onClick={() => void window.pdf.installUpdate()}>
+        <button className="link-btn" onClick={async () => setBusy((await window.pdf.installUpdate()) === 'busy')}>
           Перезапустить и обновить
         </button>
       )

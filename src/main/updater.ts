@@ -3,7 +3,6 @@ import { autoUpdater } from 'electron-updater'
 import { writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { hasActiveJobs } from './jobs'
 import type { UpdateInfo, UpdateMode, UpdateState } from '../shared/types'
 
 /**
@@ -23,9 +22,28 @@ const FIRST_CHECK_DELAY_MS = 8_000
 const CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000
 
 let mode: UpdateMode = 'none'
+let testFeedConfigured = false
 let status: UpdateState = { state: 'idle' }
 let getWindow: () => BrowserWindow | null = () => null
 let downloading: Promise<unknown> | null = null
+let installTimer: NodeJS.Timeout | null = null
+/** Сколько ждать выхода после запуска установщика, прежде чем считать, что он не запустился. */
+const INSTALL_QUIT_TIMEOUT_MS = 20_000
+
+export interface UpdaterHooks {
+  /** Идёт обработка файлов — перезапуск её прервал бы. */
+  isBusy(): boolean
+  /**
+   * Останавливает фоновую работу (пробное сжатие, анализ), убирает временные профили LibreOffice
+   * и Word — до запуска установщика: тот через пару секунд принудительно завершает программу,
+   * и обычная уборка при выходе (before-quit, will-quit) может не успеть.
+   */
+  prepareQuit(): Promise<void>
+  /** Установщик не запустился — программа продолжает работу. */
+  cancelQuit(): void
+}
+
+let hooks: UpdaterHooks = { isBusy: () => false, prepareQuit: async () => undefined, cancelQuit: () => undefined }
 
 function setStatus(next: UpdateState): void {
   status = next
@@ -41,6 +59,7 @@ function detectMode(): UpdateMode {
     writeFileSync(config, `provider: generic\nurl: ${testFeed}\nupdaterCacheDirName: pdf-studio-updater-test\n`)
     autoUpdater.forceDevUpdateConfig = true
     autoUpdater.updateConfigPath = config
+    testFeedConfigured = true
     return 'install'
   }
   if (!app.isPackaged || process.platform !== 'win32') return 'none'
@@ -107,26 +126,48 @@ async function download(): Promise<void> {
   }
 }
 
-function install(): 'ok' | 'busy' {
+function installFailed(err: unknown, version: string): void {
+  if (installTimer) clearTimeout(installTimer)
+  installTimer = null
+  hooks.cancelQuit()
+  setStatus({ state: 'error', message: describeError(err, 'install'), during: 'install', manual: true, version })
+}
+
+async function install(): Promise<'ok' | 'busy'> {
+  const retry = status.state === 'error' && status.during === 'install'
   const version =
-    status.state === 'downloaded' || (status.state === 'error' && status.during === 'install') ? status.version : undefined
+    status.state === 'downloaded' ? status.version : status.state === 'error' && status.during === 'install' ? status.version : undefined
   if (!version) return 'ok'
   // Перезапуск прервал бы обработку файлов: пусть пользователь дождётся окончания.
-  if (hasActiveJobs()) return 'busy'
+  if (hooks.isBusy()) return 'busy'
   setStatus({ state: 'installing', version })
+  await hooks.prepareQuit()
+  if (retry) {
+    // electron-updater запоминает первый вызов quitAndInstall и молча игнорирует повторные, даже если
+    // установщик не запустился, — без сброса флага «Повторить» ничего бы не делала.
+    const u = autoUpdater as unknown as { quitAndInstallCalled?: boolean }
+    if (u.quitAndInstallCalled) u.quitAndInstallCalled = false
+  }
   // Тихая установка в ту же папку и запуск новой версии; приложение закрывается само.
   // Окно мастера установки не показываем: обновление должно занимать один клик.
-  setImmediate(() => autoUpdater.quitAndInstall(true, true))
+  autoUpdater.quitAndInstall(true, true)
+  // Если программа так и не закрылась (установщик не запустился), карточка не должна зависнуть.
+  installTimer = setTimeout(() => {
+    if (status.state === 'installing') installFailed(new Error('установщик не запустился'), version)
+  }, INSTALL_QUIT_TIMEOUT_MS)
+  installTimer.unref()
   return 'ok'
 }
 
-export function initUpdater(windowGetter: () => BrowserWindow | null): void {
+export function initUpdater(windowGetter: () => BrowserWindow | null, updaterHooks: UpdaterHooks): void {
   getWindow = windowGetter
+  hooks = updaterHooks
   mode = detectMode()
 
   autoUpdater.autoDownload = false
   // Если пользователь скачал обновление, но не перезапустил программу, — ставим его при выходе.
-  autoUpdater.autoInstallOnAppQuit = true
+  // В e2e-тестах (локальный сервер вместо GitHub) — нет: на Linux установка запускает скачанный файл.
+  autoUpdater.autoInstallOnAppQuit = !testFeedConfigured
   autoUpdater.allowPrerelease = false
   autoUpdater.logger = {
     info: () => undefined,
@@ -141,8 +182,7 @@ export function initUpdater(windowGetter: () => BrowserWindow | null): void {
   // Ошибки проверки и загрузки отражаются в состоянии через отклонённые промисы; здесь — только ошибка
   // запуска установщика (без обработчика EventEmitter к тому же бросил бы исключение).
   autoUpdater.on('error', (err) => {
-    if (status.state !== 'installing') return
-    setStatus({ state: 'error', message: describeError(err, 'install'), during: 'install', manual: true, version: status.version })
+    if (status.state === 'installing') installFailed(err, status.version)
   })
 
   ipcMain.handle('update:info', (): UpdateInfo => ({ mode, current: app.getVersion(), status }))

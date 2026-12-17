@@ -22,7 +22,8 @@ let app, page
  * Локальный «сервер релизов» для проверки обновлений: отдаёт latest-linux.yml с версией feed.version
  * (null — 404, как у релиза без файла обновления) и сам файл новой версии.
  */
-const feed = { version: null, file: randomBytes(3 * 1024 * 1024) }
+// Файл «новой версии» — безвредный скрипт: на Linux обновлятор запускает скачанный AppImage.
+const feed = { version: null, file: Buffer.from('#!/bin/sh\nexit 0\n' + `# ${randomBytes(48).toString('hex')}\n`.repeat(30_000)) }
 let feedServer
 const feedSha = createHash('sha512').update(feed.file).digest('base64')
 const updaterCache = join(homedir(), '.cache', 'pdf-studio-updater-test')
@@ -90,7 +91,13 @@ before(async () => {
       )
     } else if (feed.version && url === `/${name}`) {
       res.setHeader('Content-Length', feed.file.length)
-      res.end(feed.file)
+      let off = 0
+      const tick = () => {
+        if (off >= feed.file.length) return res.end()
+        res.write(feed.file.subarray(off, (off += 128 * 1024)))
+        setTimeout(tick, 120)
+      }
+      tick()
     } else {
       res.statusCode = 404
       res.end('not found')
@@ -234,6 +241,13 @@ test('разделение: все страницы, диапазоны, виз�
   const d4 = join(outDir, 'split-visual')
   await runJob({ kind: 'split', mode: 'visual', combine: true, pagesByFile: { [text.id]: [2, 4, 6] }, output: { mode: 'folder', dir: d4 }, files: [jf(text)] })
   assert.equal(pages(join(d4, 'text_split.pdf')), 3)
+
+  // страницы за пределами документа (выбраны на другом, длинном файле) отбрасываются, а не роняют qpdf
+  const d5 = join(outDir, 'split-visual-clamp')
+  const pagesOut = [2, 3, ...Array.from({ length: 70 }, (_, i) => i + 11)]
+  const { files } = await runJob({ kind: 'split', mode: 'visual', combine: true, pagesByFile: { [text.id]: pagesOut }, output: { mode: 'folder', dir: d5 }, files: [jf(text)] })
+  assert.equal(files[text.id].status, 'done', files[text.id].message)
+  assert.equal(pages(join(d5, 'text_split.pdf')), 4)
 })
 
 test('отмена останавливает пакет', async () => {
@@ -505,6 +519,33 @@ test('PDF в Word: пароль и LibreOffice', async () => {
   }
 })
 
+test('PDF в Word: список с выступом, крупный рисунок с подписью, пароль владельца', async () => {
+  const [layout, owner] = await inspect([join(fx, 'layout.pdf'), join(fx, 'owner-locked.pdf')])
+  assert.equal(owner.info.needsPassword, false, 'пароль владельца не требует ввода')
+  const dir = join(outDir, 'pdf2word-layout')
+  const { files } = await runJob({ kind: 'pdf2word', engine: 'builtin', output: { mode: 'folder', dir }, files: [jf(layout)] })
+  assert.equal(files[layout.id].status, 'done', files[layout.id].message)
+  const xml = execFileSync('unzip', ['-p', files[layout.id].outputPath, 'word/document.xml']).toString()
+  // пункт списка: маркер на поле, текст — на 18 пт правее (360 twip), а не на 36 пт
+  const para = xml.split('</w:p>').find((p) => /#1\./.test(p))
+  const ind = /<w:ind w:left="(\d+)" w:hanging="(\d+)"/.exec(para ?? '')
+  assert.ok(ind, `выступ у пункта списка: ${para?.slice(0, 300)}`)
+  assert.ok(Math.abs(Number(ind[1]) - 360) <= 40, `w:left=${ind[1]}`)
+  assert.ok(Math.abs(Number(ind[2]) - 360) <= 40, `w:hanging=${ind[2]}`)
+  // схема почти на весь лист с подписью под ней сохраняется
+  assert.equal((xml.match(/<pic:pic\b/g) ?? []).length, 1, 'крупный рисунок не потерян')
+  assert.match(xml, /Рис\. 1\.|Figure 1\./)
+
+  // PDF только с паролем владельца: перед Word/LibreOffice снимается шифрование
+  for (const engine of ['builtin', 'libreoffice']) {
+    const { files: f2 } = await runJob({ kind: 'pdf2word', engine, output: { mode: 'folder', dir: join(dir, engine) }, files: [jf(owner)] })
+    assert.equal(f2[owner.id].status, 'done', `${engine}: ${f2[owner.id].message ?? ''}`)
+    const x = execFileSync('unzip', ['-p', f2[owner.id].outputPath, 'word/document.xml']).toString()
+    assert.match(x, /Пункт списка|A list item/, engine)
+    assert.ok(!readdirSync(join(dir, engine)).some((n) => n.startsWith('.pdfstudio')), `${engine}: временные файлы убраны`)
+  }
+})
+
 test('миниатюры: документ на 5000 страниц — в DOM только видимые', async () => {
   const big = join(outDir, 'big.pdf')
   execFileSync('qpdf', ['--empty', '--pages', ...Array(417).fill(join(fx, 'text.pdf')), '--', big])
@@ -548,6 +589,14 @@ test('обновление: проверка, ошибка, новая верс�
   await page.click('.version-line >> text=Проверить обновления')
   await page.waitForSelector('.update-card:has-text("Доступна новая версия v9.9.9")')
   await page.click('.update-card >> text=Обновить')
+  // «Скрыть» во время загрузки: события прогресса не должны возвращать плашку
+  await page.waitForSelector('.update-card[data-state="downloading"]:has-text("%")')
+  await page.click('.update-card >> text=Скрыть')
+  await page.waitForSelector('.update-card', { state: 'detached' })
+  await new Promise((r) => setTimeout(r, 800))
+  assert.equal(await page.$('.update-card[data-state="downloading"]'), null, 'плашка загрузки осталась скрытой')
+  assert.match(await page.textContent('.version-line'), /Загрузка v9\.9\.9: \d+%/)
+  // конец загрузки — новое событие: плашка «готово» появляется снова
   await page.waitForSelector('.update-card:has-text("Обновление v9.9.9 готово")', { timeout: 60_000 })
   assert.ok(await page.$('.update-card >> text=Перезапустить'))
   const pending = join(updaterCache, 'pending')
