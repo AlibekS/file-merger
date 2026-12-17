@@ -4,6 +4,7 @@ import { Home } from './components/Home'
 import { CompressView } from './views/CompressView'
 import { MergeView } from './views/MergeView'
 import { SplitView } from './views/SplitView'
+import { WordView } from './views/WordView'
 import { usePersistent } from './persist'
 import type { ToolKind, ToolsInfo } from '../../shared/types'
 
@@ -85,6 +86,7 @@ export function App() {
         {tool === 'compress' && <CompressView onBack={() => setTool(null)} tools={tools} />}
         {tool === 'merge' && <MergeView onBack={() => setTool(null)} />}
         {tool === 'split' && <SplitView onBack={() => setTool(null)} />}
+        {tool === 'word' && <WordView onBack={() => setTool(null)} tools={tools} />}
       </main>
     </div>
   )

@@ -20,16 +20,20 @@ export class CancelledError extends Error {
 export function run(
   cmd: string,
   args: string[],
-  opts: { signal?: AbortSignal; onLine?: (line: string) => void } = {}
+  opts: { signal?: AbortSignal; onLine?: (line: string) => void; killTree?: boolean } = {}
 ): Promise<RunResult> {
   return new Promise((resolve, reject) => {
     if (opts.signal?.aborted) return reject(new CancelledError())
-    const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] })
+    // killTree: программа запускает собственные дочерние процессы (soffice → soffice.bin),
+    // при отмене завершаем всё дерево: на POSIX — группу процессов, в Windows — taskkill /T.
+    const detached = !!opts.killTree && process.platform !== 'win32'
+    const child = spawn(cmd, args, { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], detached })
     let stdout = ''
     let stderr = ''
     let lineBuf = ''
     const MAX = 256 * 1024
     const onAbort = (): void => {
+      if (opts.killTree) killProcessTree(child.pid)
       child.kill('SIGKILL')
     }
     opts.signal?.addEventListener('abort', onAbort, { once: true })
@@ -59,6 +63,20 @@ export function run(
       resolve({ code, stdout, stderr })
     })
   })
+}
+
+/** Завершает процесс вместе с дочерними (для процессов, запущенных с killTree). */
+export function killProcessTree(pid: number | undefined): void {
+  if (!pid) return
+  try {
+    if (process.platform === 'win32') {
+      spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' }).on('error', () => undefined)
+    } else {
+      process.kill(-pid, 'SIGKILL')
+    }
+  } catch {
+    /* процесс уже завершён */
+  }
 }
 
 /**

@@ -1,11 +1,13 @@
 // Менеджер заданий: пул фоновых обработчиков (по числу ядер), прогресс, отмена.
 
 import { cpus, totalmem } from 'node:os'
+import { stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { WebContents } from 'electron'
 import type { FileProgress, JobFile, JobProgress, JobRequest, FileStatus } from '../shared/types'
 import { compressFile, mergeFiles, splitAllPages, extractRanges, PasswordError, MergeInputError } from './engine'
 import { CancelledError, runPool } from './proc'
+import { WordSession, convertBuiltin, convertWithLibreOffice, engineConcurrency, findLibreOffice } from './word'
 import { uniquePath, release, stem, ensureDir, sanitizeFileName, rmDirIfEmpty } from './fsutil'
 import { parseRanges, clampRanges, pagesToRanges, rangeLabel, type PageRange } from '../shared/ranges'
 
@@ -179,6 +181,43 @@ export function startJob(wc: WebContents, req: JobRequest): string {
         weight
       )
       return { outputDir: req.output.mode === 'folder' ? req.output.dir : firstDir }
+    }
+
+    if (req.kind === 'word') {
+      const engine = req.engine
+      const soffice = engine === 'libreoffice' ? findLibreOffice() : null
+      const session = engine === 'word' ? new WordSession() : null
+      let lastDir: string | undefined
+      try {
+        await runPool(
+          req.files,
+          engineConcurrency(engine),
+          async (f) => {
+            const dir = outDirFor(f, req)
+            lastDir = dir
+            const target = uniquePath(dir, `${stem(f.path)}.pdf`)
+            rep.file(f.id, 'processing', { fraction: 0 })
+            try {
+              await ensureDir(dir)
+              if (session) await session.convert(f.path, target, signal)
+              else if (engine === 'libreoffice') {
+                if (!soffice) throw new Error('LibreOffice не найден')
+                await convertWithLibreOffice(soffice, f.path, target, signal)
+              } else await convertBuiltin(f.path, target, `pdfstudio://file/${encodeURIComponent(f.path)}`, signal)
+              rep.file(f.id, 'done', { outputSize: (await stat(target)).size, outputPath: target })
+            } catch (e) {
+              const { status, message } = errorStatus(e)
+              rep.file(f.id, status === 'locked' ? 'error' : status, { message })
+            } finally {
+              release(target)
+            }
+          },
+          signal
+        )
+      } finally {
+        await session?.close()
+      }
+      return { outputDir: req.output.mode === 'folder' ? req.output.dir : lastDir }
     }
 
     if (req.kind === 'merge') {

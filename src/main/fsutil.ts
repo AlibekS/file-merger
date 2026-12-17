@@ -2,15 +2,17 @@ import { readdir, stat, mkdir, rename, rm, rmdir, copyFile } from 'node:fs/promi
 import { existsSync } from 'node:fs'
 import { join, basename, extname, dirname } from 'node:path'
 import { randomBytes } from 'node:crypto'
-import type { FileEntry } from '../shared/types'
+import type { FileEntry, FileKind } from '../shared/types'
+import { EXTENSIONS, extOf } from '../shared/formats'
 
 let idCounter = 0
 export const newId = (): string => `f${Date.now().toString(36)}${(idCounter++).toString(36)}`
 
-const isPdf = (p: string): boolean => extname(p).toLowerCase() === '.pdf'
-
-/** Разворачивает выбранные пути: папки обходятся рекурсивно, берутся только .pdf. */
-export async function collectPdfs(paths: string[]): Promise<FileEntry[]> {
+/** Разворачивает выбранные пути: папки обходятся рекурсивно, берутся только файлы нужного типа. */
+export async function collectFiles(paths: string[], kind: FileKind = 'pdf'): Promise<FileEntry[]> {
+  const exts = EXTENSIONS[kind] ?? EXTENSIONS.pdf
+  // «~$имя.docx» — служебные файлы блокировки, которые Word создаёт рядом с открытым документом.
+  const accept = (p: string): boolean => exts.includes(extOf(p)) && !basename(p).startsWith('~$')
   const out: FileEntry[] = []
   const seen = new Set<string>()
 
@@ -34,7 +36,7 @@ export async function collectPdfs(paths: string[]): Promise<FileEntry[]> {
         if (n.startsWith('.')) continue
         await visit(join(p, n), depth + 1)
       }
-    } else if (st.isFile() && isPdf(p) && !seen.has(p)) {
+    } else if (st.isFile() && accept(p) && !seen.has(p)) {
       seen.add(p)
       out.push({ id: newId(), path: p, name: basename(p), size: st.size })
     }

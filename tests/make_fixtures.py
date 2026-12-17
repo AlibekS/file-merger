@@ -83,3 +83,45 @@ for p in range(3):
     c.showPage()
 c.save()
 print('docscan ok')
+
+# 6. Документы Word: многостраничный текст с таблицей и альбомным разделом, RTF, повреждённый и «зашифрованный».
+try:
+    from docx import Document
+    from docx.shared import Pt, Cm
+    from docx.enum.section import WD_ORIENT, WD_SECTION
+except ImportError:
+    Document = None
+if Document:
+    wd = f'{out}/word'
+    os.makedirs(f'{wd}/sub', exist_ok=True)
+    d = Document()
+    d.sections[0].header.paragraphs[0].text = 'Колонтитул PDF Studio'
+    d.add_heading('Отчёт о проверке конвертации', 0)
+    for i in range(40):
+        d.add_heading(f'Раздел {i + 1}', 1) if i % 10 == 0 else None
+        d.add_paragraph(f'Абзац {i + 1}. ' + 'Съешь же ещё этих мягких французских булок, да выпей чаю. ' * 6)
+    t = d.add_table(rows=1, cols=3)
+    t.style = 'Table Grid'
+    t.rows[0].cells[0].text, t.rows[0].cells[1].text, t.rows[0].cells[2].text = '№', 'Наименование', 'Количество'
+    for r in range(80):
+        c = t.add_row().cells
+        c[0].text, c[1].text, c[2].text = str(r + 1), f'Позиция {r + 1}', str((r * 7) % 13)
+    s = d.add_section(WD_SECTION.NEW_PAGE)
+    s.orientation = WD_ORIENT.LANDSCAPE
+    s.page_width, s.page_height = s.page_height, s.page_width
+    d.add_paragraph('Альбомная страница')
+    d.save(f'{wd}/report.docx')
+
+    d = Document()
+    d.add_paragraph('Короткий документ')
+    d.save(f'{wd}/sub/short.docx')
+
+    with open(f'{wd}/letter.rtf', 'w') as f:
+        f.write(r'{\rtf1\ansi\deff0{\fonttbl{\f0 Arial;}}\f0\fs24 Hello from RTF\par Second line\par}')
+    with open(f'{wd}/broken.docx', 'wb') as f:
+        f.write(b'this is not a docx file')
+    # Зашифрованный docx — контейнер OLE (CFB) вместо zip.
+    with open(f'{wd}/locked.docx', 'wb') as f:
+        f.write(bytes([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) + b'\0' * 504)
+    with open(f'{wd}/~$report.docx', 'wb') as f:
+        f.write(b'lock file')
