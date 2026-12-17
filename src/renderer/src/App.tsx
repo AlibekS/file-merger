@@ -5,6 +5,7 @@ import { CompressView } from './views/CompressView'
 import { MergeView } from './views/MergeView'
 import { SplitView } from './views/SplitView'
 import { WordView } from './views/WordView'
+import { PdfWordView } from './views/PdfWordView'
 import { usePersistent } from './persist'
 import type { ToolKind, ToolsInfo } from '../../shared/types'
 
@@ -28,8 +29,13 @@ export function App() {
   const systemDark = useSystemDark()
   const dark = appearance.theme === 'auto' ? systemDark : appearance.theme === 'dark'
 
+  // Windows может временно отключить Acrylic (окно развёрнуто, экономия заряда…) — тогда
+  // вместо системного стекла включается встроенная подложка, а не чёрный фон.
+  const [glassFallback, setGlassFallback] = useState(false)
+
   useEffect(() => {
     void window.pdf.tools().then(setTools)
+    return window.pdf.onGlassFallback(setGlassFallback)
   }, [])
 
   // Тема и включение Liquid Glass: только это уходит в main-процесс (материал окна, заголовок).
@@ -37,11 +43,14 @@ export function App() {
   useEffect(() => {
     const root = document.documentElement
     root.dataset.theme = dark ? 'dark' : 'light'
-    const native = !!tools?.nativeGlass
+    const native = !!tools?.nativeGlass && !glassFallback
     root.dataset.glass = glass ? (native ? 'native' : 'emulated') : 'off'
     root.dataset.platform = tools?.platform ?? ''
+  }, [glass, dark, tools, glassFallback])
+
+  useEffect(() => {
     void window.pdf.setAppearance({ glass, dark, theme })
-  }, [glass, theme, dark, tools])
+  }, [glass, theme, dark])
 
   // Глубина прозрачности — чисто CSS-переменные, без IPC; не чаще одного раза за кадр.
   useEffect(() => {
@@ -87,6 +96,7 @@ export function App() {
         {tool === 'merge' && <MergeView onBack={() => setTool(null)} />}
         {tool === 'split' && <SplitView onBack={() => setTool(null)} />}
         {tool === 'word' && <WordView onBack={() => setTool(null)} tools={tools} />}
+        {tool === 'pdf2word' && <PdfWordView onBack={() => setTool(null)} tools={tools} />}
       </main>
     </div>
   )

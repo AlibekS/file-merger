@@ -7,7 +7,8 @@ import { tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 
 const QPDF_VERSION = '12.2.0'
-const GS_TAG = 'gs10060'
+// 10.08.1: в версиях до 10.08 есть известные обходы -dSAFER на специально подготовленных PDF.
+const GS_TAG = 'gs10081'
 const QPDF_URL = `https://github.com/qpdf/qpdf/releases/download/v${QPDF_VERSION}/qpdf-${QPDF_VERSION}-msvc64.zip`
 const GS_URL = `https://github.com/ArtifexSoftware/ghostpdl-downloads/releases/download/${GS_TAG}/${GS_TAG}w64.exe`
 

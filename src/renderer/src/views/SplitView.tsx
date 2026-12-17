@@ -52,7 +52,9 @@ export function SplitView({ onBack }: { onBack: () => void }) {
 
   const active = activeId ? files.items[activeId] : undefined
   const runnable = files.list.filter(isRunnable)
-  const maxPages = Math.max(0, ...runnable.map((f) => f.info?.pages ?? 0))
+  // reduce, а не Math.max(...массив): десятки тысяч аргументов переполняют стек.
+  const maxPages = runnable.reduce((m, f) => Math.max(m, f.info?.pages ?? 0), 0)
+  const allCounted = runnable.length > 0 && runnable.every((f) => !!f.info?.pages)
   const parsed = useMemo(() => (mode === 'ranges' ? parseRanges(ranges) : null), [mode, ranges])
   const selectedTotal = Object.entries(selection).reduce((s, [id, set]) => s + (files.items[id] ? set.size : 0), 0)
 
@@ -60,6 +62,8 @@ export function SplitView({ onBack }: { onBack: () => void }) {
   if (files.list.some((f) => f.status === 'pending')) blocker = 'Идёт анализ файлов…'
   else if (!runnable.length) blocker = files.list.length ? 'Нет файлов, готовых к обработке' : 'Добавьте PDF файлы'
   else if (mode === 'ranges' && parsed?.error) blocker = parsed.error
+  else if (mode === 'ranges' && parsed && allCounted && parsed.ranges.every((r) => r.from > maxPages))
+    blocker = `Все диапазоны за пределами документов (в самом длинном ${maxPages} стр.)`
   else if (mode === 'visual' && selectedTotal === 0) blocker = 'Отметьте страницы на миниатюрах'
   else if (output.mode === 'folder' && !output.dir) blocker = 'Выберите папку для сохранения'
 

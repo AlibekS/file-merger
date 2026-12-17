@@ -67,12 +67,21 @@ export default defineConfig({
   renderer: {
     root: resolve(__dirname, 'src/renderer'),
     plugins: [react(), docxPreviewSectionBreaks()],
+    // В режиме разработки зависимости пребандлятся в .vite/deps, и плагин-патч их не видит.
+    // docx-preview исключаем из пребандла (он и так ES-модуль) — патч применяется и в `npm run dev`;
+    // его CommonJS-зависимость jszip пребандлим явно.
+    optimizeDeps: {
+      exclude: ['docx-preview'],
+      include: ['docx-preview > jszip']
+    },
     build: {
       rollupOptions: {
         input: {
           index: resolve(__dirname, 'src/renderer/index.html'),
           // скрытая страница встроенного конвертера Word → PDF
-          docx: resolve(__dirname, 'src/renderer/docx.html')
+          docx: resolve(__dirname, 'src/renderer/docx.html'),
+          // скрытая страница встроенного конвертера PDF → Word
+          pdfword: resolve(__dirname, 'src/renderer/pdfword.html')
         }
       }
     }

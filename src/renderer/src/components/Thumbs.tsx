@@ -1,33 +1,31 @@
 // Сетка миниатюр страниц (pdf.js). Файл читается частями через Range-запросы,
-// поэтому даже гигабайтный документ открывается мгновенно; миниатюры рисуются
-// лениво — только для видимых страниц.
+// поэтому даже гигабайтный документ открывается мгновенно. Сетка виртуализирована:
+// в DOM — только видимые ряды, миниатюры рисуются для видимых страниц, а готовые
+// изображения хранятся в ограниченном кэше (дальние освобождаются) — документ
+// на десятки тысяч страниц не съедает память.
 
-import { memo, useCallback, useEffect, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import * as pdfjs from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { Icon } from '../icons'
+import { RangeTransport } from '../pdf-range'
 import type { Item } from '../useFiles'
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 
-class RangeTransport extends pdfjs.PDFDataRangeTransport {
-  constructor(
-    private url: string,
-    length: number
-  ) {
-    super(length, new Uint8Array(0))
-  }
-  requestDataRange(begin: number, end: number): void {
-    fetch(this.url, { headers: { Range: `bytes=${begin}-${end - 1}` } })
-      .then((r) => r.arrayBuffer())
-      .then((buf) => this.onDataRange(begin, new Uint8Array(buf)))
-      .catch(() => undefined)
-  }
-}
-
 type Doc = pdfjs.PDFDocumentProxy
 
 const THUMB_W = 150
+/** Минимальная ширина колонки и промежутки — как в CSS (.thumbs). */
+const COL_MIN = 128
+const GAP_X = 14
+const GAP_Y = 18
+const PAD = 16
+/** Высота подписи с номером страницы под листом. */
+const LABEL_H = 24
+const OVERSCAN_ROWS = 2
+/** Сколько готовых миниатюр держать в памяти. */
+const CACHE_LIMIT = 300
 
 export function Thumbs({
   item,
@@ -41,31 +39,44 @@ export function Thumbs({
   const [doc, setDoc] = useState<Doc | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [aspect, setAspect] = useState(1.414)
-  const [urls, setUrls] = useState<Record<number, string>>({})
-  const queue = useRef<number[]>([])
+  // Готовые миниатюры: Map в ref (без копирования объекта на каждую), перерисовка — по счётчику.
+  const cache = useRef(new Map<number, string>())
+  const [, setVersion] = useState(0)
   // Занятость отслеживается для конкретного документа: при смене файла старый
   // цикл отрисовки может «зависнуть» на уничтоженном документе.
   const busy = useRef<Doc | null>(null)
   const docRef = useRef<Doc | null>(null)
   docRef.current = doc
-  const requested = useRef(new Set<number>())
+  /** Страницы, которые сейчас видны (с запасом) — только их и рисуем. */
+  const wanted = useRef<{ from: number; to: number }>({ from: 1, to: 0 })
   const lastClicked = useRef<number | null>(null)
-  // blob-URL готовых миниатюр: храним в ref, чтобы освободить именно то, что было создано.
-  const urlsRef = useRef<Record<number, string>>({})
   const selectedRef = useRef(selected)
   selectedRef.current = selected
   const onChangeRef = useRef(onChange)
   onChangeRef.current = onChange
 
+  const scroller = useRef<HTMLDivElement>(null)
+  const [viewport, setViewport] = useState({ width: 600, height: 500, top: 0 })
+
+  const releaseAll = (): void => {
+    for (const u of cache.current.values()) URL.revokeObjectURL(u)
+    cache.current.clear()
+  }
+
   useEffect(() => {
     let cancelled = false
     setDoc(null)
     setError(null)
-    setUrls({})
-    requested.current = new Set()
-    queue.current = []
+    releaseAll()
+    setVersion((v) => v + 1)
+    const fail = (message: string): void => {
+      if (!cancelled) setError(`Не удалось открыть: ${message}`)
+    }
     const task = pdfjs.getDocument({
-      range: new RangeTransport(window.pdf.fileUrl(item.path), item.size),
+      range: new RangeTransport(window.pdf.fileUrl(item.path), item.size, (m) => {
+        fail(m)
+        void task.destroy()
+      }),
       password: item.password,
       disableAutoFetch: true,
       disableStream: true,
@@ -83,83 +94,104 @@ export function Thumbs({
         setAspect(vp.height / vp.width)
         setDoc(d)
       },
-      (e: Error) => {
-        if (!cancelled) setError(`Не удалось открыть: ${e.message}`)
-      }
+      (e: Error) => fail(e.message)
     )
     return () => {
       cancelled = true
       void task.destroy()
       // смена файла или размонтирование — освобождаем все созданные миниатюры
-      for (const u of Object.values(urlsRef.current)) URL.revokeObjectURL(u)
-      urlsRef.current = {}
+      releaseAll()
     }
   }, [item.path, item.size, item.password])
 
-  const pump = useCallback(async (d: Doc) => {
-    if (busy.current === d) return
-    busy.current = d
-    try {
-      while (queue.current.length && docRef.current === d) {
-        const n = queue.current.shift()!
-        try {
-          const page = await d.getPage(n)
-          const base = page.getViewport({ scale: 1 })
-          const scale = (THUMB_W * Math.min(2, window.devicePixelRatio || 1)) / base.width
-          const vp = page.getViewport({ scale })
-          const canvas = document.createElement('canvas')
-          canvas.width = Math.ceil(vp.width)
-          canvas.height = Math.ceil(vp.height)
-          const ctx = canvas.getContext('2d')!
-          ctx.fillStyle = '#fff'
-          ctx.fillRect(0, 0, canvas.width, canvas.height)
-          await page.render({ canvasContext: ctx, viewport: vp }).promise
-          page.cleanup()
-          const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', 0.82))
-          if (blob && docRef.current === d) {
-            const url = URL.createObjectURL(blob)
-            urlsRef.current[n] = url
-            setUrls((u) => ({ ...u, [n]: url }))
-          }
-        } catch (e) {
-          // страница не отрисовалась — оставляем заглушку
-          console.warn('thumbnail', n, e)
-        }
-      }
-    } finally {
-      if (busy.current === d) busy.current = null
+  const pages = item.info?.pages ?? doc?.numPages ?? 0
+
+  // ── геометрия сетки ──
+  const inner = Math.max(COL_MIN, viewport.width - PAD * 2)
+  const cols = Math.max(1, Math.floor((inner + GAP_X) / (COL_MIN + GAP_X)))
+  const colW = (inner - GAP_X * (cols - 1)) / cols
+  const rowH = colW * aspect + LABEL_H
+  const rows = Math.ceil(pages / cols)
+  const firstRow = Math.max(0, Math.floor((viewport.top - PAD) / (rowH + GAP_Y)) - OVERSCAN_ROWS)
+  const lastRow = Math.min(rows - 1, Math.ceil((viewport.top + viewport.height - PAD) / (rowH + GAP_Y)) + OVERSCAN_ROWS)
+  const fromPage = firstRow * cols + 1
+  const toPage = Math.min(pages, (lastRow + 1) * cols)
+
+  useLayoutEffect(() => {
+    const el = scroller.current
+    if (!el) return
+    const sync = (): void => setViewport({ width: el.clientWidth, height: el.clientHeight, top: el.scrollTop })
+    const ro = new ResizeObserver(sync)
+    ro.observe(el)
+    sync()
+    return () => ro.disconnect()
+  }, [doc, error])
+
+  /** Освобождает миниатюры, далёкие от видимой области, если кэш переполнен. */
+  const trim = useCallback(() => {
+    const c = cache.current
+    if (c.size <= CACHE_LIMIT) return
+    const { from, to } = wanted.current
+    const mid = (from + to) / 2
+    const far = [...c.keys()].filter((n) => n < from || n > to).sort((a, b) => Math.abs(b - mid) - Math.abs(a - mid))
+    for (const n of far.slice(0, c.size - CACHE_LIMIT)) {
+      URL.revokeObjectURL(c.get(n)!)
+      c.delete(n)
     }
   }, [])
 
-  const request = useCallback(
-    (n: number) => {
-      const d = docRef.current
-      if (!d || requested.current.has(n)) return
-      requested.current.add(n)
-      queue.current.push(n)
-      void pump(d)
+  const pump = useCallback(
+    async (d: Doc) => {
+      if (busy.current === d) return
+      busy.current = d
+      try {
+        while (docRef.current === d) {
+          // следующая видимая страница без миниатюры (при прокрутке список меняется на лету)
+          const { from, to } = wanted.current
+          let n = 0
+          for (let p = from; p <= to; p++) {
+            if (!cache.current.has(p)) {
+              n = p
+              break
+            }
+          }
+          if (!n) break
+          try {
+            const page = await d.getPage(n)
+            const base = page.getViewport({ scale: 1 })
+            const scale = (THUMB_W * Math.min(2, window.devicePixelRatio || 1)) / base.width
+            const vp = page.getViewport({ scale })
+            const canvas = document.createElement('canvas')
+            canvas.width = Math.ceil(vp.width)
+            canvas.height = Math.ceil(vp.height)
+            const ctx = canvas.getContext('2d')!
+            ctx.fillStyle = '#fff'
+            ctx.fillRect(0, 0, canvas.width, canvas.height)
+            await page.render({ canvasContext: ctx, viewport: vp }).promise
+            page.cleanup()
+            const blob = await new Promise<Blob | null>((r) => canvas.toBlob(r, 'image/jpeg', 0.82))
+            if (docRef.current !== d) break
+            // пустая строка — «не удалось»: не пытаемся снова, показываем заглушку
+            cache.current.set(n, blob ? URL.createObjectURL(blob) : '')
+          } catch (e) {
+            if (docRef.current !== d) break
+            console.warn('thumbnail', n, e)
+            cache.current.set(n, '')
+          }
+          trim()
+          setVersion((v) => v + 1)
+        }
+      } finally {
+        if (busy.current === d) busy.current = null
+      }
     },
-    [pump]
+    [trim]
   )
 
-  // Один наблюдатель на всю сетку: карточка, попавшая в зону видимости, запрашивает миниатюру.
-  const ioRef = useRef<IntersectionObserver | null>(null)
-  if (!ioRef.current) {
-    ioRef.current = new IntersectionObserver(
-      (entries, io) => {
-        for (const e of entries) {
-          if (!e.isIntersecting) continue
-          io.unobserve(e.target)
-          request(Number((e.target as HTMLElement).dataset.page))
-        }
-      },
-      { rootMargin: '300px' }
-    )
-  }
-  const io = ioRef.current
-  useEffect(() => () => io.disconnect(), [io])
-
-  const pages = item.info?.pages ?? doc?.numPages ?? 0
+  useEffect(() => {
+    wanted.current = { from: fromPage, to: toPage }
+    if (doc) void pump(doc)
+  }, [doc, fromPage, toPage, pump])
 
   const toggle = useCallback((n: number, shift: boolean) => {
     const selected = selectedRef.current
@@ -173,6 +205,9 @@ export function Thumbs({
     lastClicked.current = n
     onChangeRef.current(next)
   }, [])
+
+  const visible: number[] = []
+  for (let n = fromPage; n <= toPage; n++) visible.push(n)
 
   return (
     <div className="thumbs-wrap">
@@ -205,10 +240,32 @@ export function Thumbs({
           <p>Открываем документ…</p>
         </div>
       ) : (
-        <div className="thumbs">
-          {Array.from({ length: pages }, (_, i) => i + 1).map((n) => (
-            <Thumb key={n} n={n} aspect={aspect} url={urls[n]} on={selected.has(n)} io={io} onToggle={toggle} />
-          ))}
+        <div
+          className="thumbs"
+          ref={scroller}
+          onScroll={(e) => {
+            // значение читается сразу: к моменту вызова updater'а currentTarget уже сброшен
+            const top = e.currentTarget.scrollTop
+            setViewport((v) => (v.top === top ? v : { ...v, top }))
+          }}
+        >
+          <div className="thumbs-inner" style={{ height: PAD * 2 + rows * rowH + Math.max(0, rows - 1) * GAP_Y }}>
+            {visible.map((n) => {
+              const row = Math.floor((n - 1) / cols)
+              const col = (n - 1) % cols
+              return (
+                <Thumb
+                  key={n}
+                  n={n}
+                  aspect={aspect}
+                  url={cache.current.get(n)}
+                  on={selected.has(n)}
+                  onToggle={toggle}
+                  style={{ left: PAD + col * (colW + GAP_X), top: PAD + row * (rowH + GAP_Y), width: colW }}
+                />
+              )
+            })}
+          </div>
         </div>
       )}
     </div>
@@ -220,29 +277,25 @@ const Thumb = memo(function Thumb({
   aspect,
   url,
   on,
-  io,
-  onToggle
+  onToggle,
+  style
 }: {
   n: number
   aspect: number
+  /** undefined — ещё рисуется, '' — не удалось нарисовать. */
   url?: string
   on: boolean
-  io: IntersectionObserver
   onToggle: (n: number, shift: boolean) => void
+  style: { left: number; top: number; width: number }
 }) {
-  const ref = useRef<HTMLButtonElement>(null)
-  useEffect(() => {
-    if (url) return
-    const el = ref.current
-    if (!el) return
-    io.observe(el)
-    return () => io.unobserve(el)
-  }, [url, io])
-
   return (
-    <button ref={ref} className="thumb" data-page={n} aria-pressed={on} onClick={(e) => onToggle(n, e.shiftKey)} title={`Страница ${n}`}>
+    <button className="thumb" style={style} aria-pressed={on} onClick={(e) => onToggle(n, e.shiftKey)} title={`Страница ${n}`}>
       <div className="paper" style={{ aspectRatio: `1 / ${aspect}` }}>
-        {url ? <img src={url} alt="" draggable={false} /> : <div className="ph"><span className="spinner" /></div>}
+        {url ? (
+          <img src={url} alt="" draggable={false} />
+        ) : (
+          <div className="ph">{url === undefined && <span className="spinner" />}</div>
+        )}
         <span className="tick">
           <Icon.Check />
         </span>
@@ -250,4 +303,4 @@ const Thumb = memo(function Thumb({
       {n}
     </button>
   )
-})
+}, (a, b) => a.n === b.n && a.aspect === b.aspect && a.url === b.url && a.on === b.on && a.onToggle === b.onToggle && a.style.left === b.style.left && a.style.top === b.style.top && a.style.width === b.style.width)

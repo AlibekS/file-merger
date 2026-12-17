@@ -83,6 +83,21 @@ export function WordIcon(props: P) {
   )
 }
 
+/** PDF в Word: коралловый PDF переходит в синий документ Word. */
+export function PdfWordIcon(props: P) {
+  return (
+    <svg viewBox="0 0 56 56" aria-hidden {...props}>
+      <rect x="2" y="2" width="30" height="30" rx="4.5" fill={CORAL_2} />
+      <rect x="24" y="24" width="30" height="30" rx="4.5" fill={WORD_BLUE} />
+      <line x1="25" y1="31" x2="31" y2="25" stroke="#fff" strokeWidth="1.6" strokeDasharray="1.6 2.4" strokeLinecap="round" />
+      <text x="16" y="20.5" textAnchor="middle" fontSize="9.5" fontWeight="800" fill="#fff" fontFamily="Segoe UI, Arial, sans-serif">
+        PDF
+      </text>
+      <Arrow x1={33} y1={39} x2={46} y2={39} />
+    </svg>
+  )
+}
+
 const stroke = {
   fill: 'none',
   stroke: 'currentColor',

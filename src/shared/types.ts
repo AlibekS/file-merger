@@ -1,9 +1,9 @@
 // Типы, общие для main-процесса, preload и интерфейса.
 
-export type ToolKind = 'merge' | 'split' | 'compress' | 'word'
+export type ToolKind = 'merge' | 'split' | 'compress' | 'word' | 'pdf2word'
 /** Какие файлы принимает инструмент. */
 export type FileKind = 'pdf' | 'word'
-/** Движок конвертации Word → PDF. */
+/** Движок конвертации Word ⇄ PDF. */
 export type WordEngine = 'word' | 'libreoffice' | 'builtin'
 export type CompressPreset = 'light' | 'medium' | 'ultra'
 export type OutputMode = 'folder' | 'source'
@@ -86,21 +86,30 @@ export interface OutputTarget {
 
 export type SplitMode = 'all' | 'ranges' | 'visual'
 
-export interface CompressJob {
+/** Общие поля задания. */
+interface JobBase {
+  /**
+   * Идентификатор задания, созданный интерфейсом до запуска: события прогресса могут прийти
+   * раньше ответа на startJob (задание без единого await завершается мгновенно).
+   */
+  jobId?: string
+}
+
+export interface CompressJob extends JobBase {
   kind: 'compress'
   files: JobFile[]
   preset: CompressPreset
   output: OutputTarget
 }
 
-export interface MergeJob {
+export interface MergeJob extends JobBase {
   kind: 'merge'
   files: JobFile[]
   fileName: string
   output: OutputTarget
 }
 
-export interface SplitJob {
+export interface SplitJob extends JobBase {
   kind: 'split'
   files: JobFile[]
   mode: SplitMode
@@ -113,14 +122,22 @@ export interface SplitJob {
   output: OutputTarget
 }
 
-export interface ConvertJob {
+export interface ConvertJob extends JobBase {
   kind: 'word'
   files: JobFile[]
   engine: WordEngine
   output: OutputTarget
 }
 
-export type JobRequest = CompressJob | MergeJob | SplitJob | ConvertJob
+/** PDF → документ Word (.docx). */
+export interface PdfToWordJob extends JobBase {
+  kind: 'pdf2word'
+  files: JobFile[]
+  engine: WordEngine
+  output: OutputTarget
+}
+
+export type JobRequest = CompressJob | MergeJob | SplitJob | ConvertJob | PdfToWordJob
 
 export interface FileProgress {
   jobId: string
@@ -142,6 +159,9 @@ export interface JobProgress {
   fraction: number
   finished: boolean
   cancelled?: boolean
+  /** Итог по файлам (в финальном событии): успешно обработано и завершилось ошибкой. */
+  succeeded?: number
+  failed?: number
   outputDir?: string
   outputPath?: string
   outputSize?: number
@@ -162,16 +182,23 @@ export interface ToolsInfo {
 export type ThemeSetting = 'light' | 'dark' | 'auto'
 
 export interface PdfApi {
+  /** process.platform: в Windows сравнение путей не учитывает регистр. */
+  platform: string
   tools(): Promise<ToolsInfo>
   pickFiles(kind?: FileKind): Promise<string[]>
   pickFolder(): Promise<string | null>
   /** Разворачивает папки рекурсивно, отбрасывает файлы не того типа (по умолчанию — не-PDF). */
   resolvePaths(paths: string[], kind?: FileKind): Promise<FileEntry[]>
-  /** Анализирует файлы; результаты приходят пачками через onInfo. */
-  inspect(files: { id: string; path: string; password?: string }[]): Promise<void>
+  /**
+   * Анализирует файлы; результаты приходят пачками через onInfo. scope — владелец (экран со списком):
+   * его фоновые анализ и пробное сжатие отменяются через forget.
+   */
+  inspect(files: { id: string; path: string; password?: string }[], scope?: string): Promise<void>
   onInfo(cb: (infos: FileInfo[]) => void): () => void
   /** Пробное сжатие 1–2 страниц для точного прогноза; результаты — через onRatios. */
-  sample(files: { id: string; path: string; password?: string; pages: number }[]): Promise<void>
+  sample(files: { id: string; path: string; password?: string; pages: number }[], scope?: string): Promise<void>
+  /** Отменяет фоновый анализ и пробное сжатие: файлов ids или (без ids) всего scope. */
+  forget(scope: string, ids?: string[]): Promise<void>
   onRatios(cb: (r: { id: string; ratios: Record<CompressPreset, number> | null }[]) => void): () => void
   startJob(job: JobRequest): Promise<string>
   cancelJob(jobId: string): Promise<void>
@@ -181,6 +208,11 @@ export interface PdfApi {
   showInFolder(path: string): Promise<void>
   openPath(path: string): Promise<void>
   setAppearance(opts: { glass: boolean; dark: boolean; theme: ThemeSetting }): Promise<void>
+  /**
+   * Системное стекло временно недоступно (окно развёрнуто, экономия заряда, прозрачность отключена в ОС):
+   * Windows рисовала бы вместо Acrylic чёрный фон — интерфейс переключается на встроенную подложку.
+   */
+  onGlassFallback(cb: (fallback: boolean) => void): () => void
   getPathForFile(file: File): string
   /** URL для чтения PDF в pdf.js (поддерживает Range-запросы). */
   fileUrl(path: string): string

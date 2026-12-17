@@ -349,17 +349,44 @@ export function ProgressFooter({
   const finished = progress.finished
   const pct = Math.round(progress.fraction * 100)
   const openTarget = progress.outputPath ?? progress.outputDir
+  const failed = progress.failed ?? 0
+  const succeeded = progress.succeeded ?? 0
+  // Итог честный: «Готово» — только если что-то действительно получилось.
+  const outcome: 'ok' | 'partial' | 'failed' | 'empty' | 'cancelled' = !finished
+    ? 'ok'
+    : progress.cancelled
+      ? 'cancelled'
+      : succeeded === 0 && failed > 0
+        ? 'failed'
+        : failed > 0
+          ? 'partial'
+          : progress.succeeded === 0 && !progress.outputPath
+            ? 'empty'
+            : 'ok'
+  const title = {
+    ok: 'Готово',
+    cancelled: 'Обработка отменена',
+    failed: 'Не удалось обработать',
+    partial: `Готово, с ошибками: ${failed.toLocaleString('ru-RU')}`,
+    empty: 'Нечего обрабатывать'
+  }[outcome]
   return (
     <div className="progress-bar surface">
       <div className="label">
         {finished
-          ? progress.cancelled
-            ? 'Обработка отменена'
-            : 'Готово'
+          ? title
           : `Обработано ${progress.done.toLocaleString('ru-RU')} из ${progress.total.toLocaleString('ru-RU')} ${plural(progress.total, 'файла', 'файлов', 'файлов')}`}
-        <small>{finished ? doneText : `${pct}%`}</small>
+        <small>
+          {finished
+            ? outcome === 'failed'
+              ? 'Причина указана в строке файла'
+              : outcome === 'empty'
+                ? 'Ни один файл не попал в обработку'
+                : doneText
+            : `${pct}%`}
+        </small>
       </div>
-      <div className={`track-lg ${finished ? 'done' : ''}`}>
+      <div className={`track-lg ${finished ? (outcome === 'failed' ? 'failed' : outcome === 'partial' ? 'partial' : outcome === 'cancelled' || outcome === 'empty' ? 'muted' : 'done') : ''}`}>
         <i style={{ width: `${finished ? 100 : Math.max(2, pct)}%` }} />
       </div>
       {running && (
@@ -367,7 +394,7 @@ export function ProgressFooter({
           <Icon.X /> Отменить
         </button>
       )}
-      {finished && openTarget && (
+      {finished && openTarget && (outcome === 'ok' || outcome === 'partial') && (
         <button
           className="btn"
           onClick={() =>

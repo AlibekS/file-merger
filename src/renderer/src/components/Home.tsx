@@ -1,4 +1,4 @@
-import { CompressIcon, MergeIcon, SplitIcon, WordIcon } from '../icons'
+import { CompressIcon, MergeIcon, PdfWordIcon, SplitIcon, WordIcon } from '../icons'
 import type { ToolKind } from '../../../shared/types'
 
 export const TOOLS: { id: ToolKind; title: string; desc: string; Icon: typeof MergeIcon }[] = [
@@ -25,6 +25,12 @@ export const TOOLS: { id: ToolKind; title: string; desc: string; Icon: typeof Me
     title: 'Word в PDF',
     desc: 'Конвертируйте документы Word (.docx, .doc, .rtf, .odt) в PDF с сохранением оформления — по одному или пачкой.',
     Icon: WordIcon
+  },
+  {
+    id: 'pdf2word',
+    title: 'PDF в Word',
+    desc: 'Превращайте PDF в редактируемые документы Word (.docx): текст, шрифты, отступы и изображения — по одному или пачкой.',
+    Icon: PdfWordIcon
   }
 ]
 

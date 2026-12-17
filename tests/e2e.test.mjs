@@ -17,14 +17,17 @@ let app, page
 
 const pages = (p) => Number(execFileSync('qpdf', ['--show-npages', p]).toString())
 
-/** Запускает задание и ждёт его завершения, собирая прогресс файлов. */
+/**
+ * Запускает задание и ждёт его завершения, собирая прогресс файлов. id задания задаётся заранее,
+ * как это делает интерфейс: событие о завершении может прийти раньше ответа startJob.
+ */
 async function runJob(job) {
   return page.evaluate(
     (job) =>
       new Promise((resolve) => {
         const files = {}
+        const id = `t-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`
         const offF = window.pdf.onFileProgress((list) => list.forEach((p) => (files[p.fileId] = p)))
-        let id = null
         const offJ = window.pdf.onJobProgress((p) => {
           if (p.jobId === id && p.finished) {
             offF()
@@ -32,7 +35,7 @@ async function runJob(job) {
             setTimeout(() => resolve({ job: p, files }), 50)
           }
         })
-        window.pdf.startJob(job).then((x) => (id = x))
+        window.pdf.startJob({ ...job, jobId: id })
       }),
     job
   )
@@ -72,9 +75,9 @@ after(async () => {
   await app?.close()
 })
 
-test('главный экран: четыре карточки', async () => {
+test('главный экран: пять карточек', async () => {
   const titles = await page.$$eval('.tool-card h2', (els) => els.map((e) => e.textContent))
-  assert.deepEqual(titles, ['Объединить PDF', 'Разделить PDF', 'Сжать PDF', 'Word в PDF'])
+  assert.deepEqual(titles, ['Объединить PDF', 'Разделить PDF', 'Сжать PDF', 'Word в PDF', 'PDF в Word'])
 })
 
 test('анализ: страницы, пароль, повреждённый файл, папки', async () => {
@@ -125,6 +128,13 @@ test('сжатие: уже сжатый файл → копия оригинал
   assert.ok(['done', 'optimal'].includes(files[text.id].status))
   assert.equal(files[locked.id].status, 'locked')
   assert.equal(files[broken.id].status, 'error')
+  // честный итог: не «Готово» для всех, а 1 успешно и 2 с ошибкой
+  assert.equal(job.succeeded, 1)
+  assert.equal(job.failed, 2)
+
+  const { job: bad } = await runJob({ kind: 'compress', preset: 'light', output: { mode: 'folder', dir }, files: [jf(broken)] })
+  assert.equal(bad.succeeded, 0)
+  assert.equal(bad.failed, 1)
 
   const { files: f2 } = await runJob({
     kind: 'compress',
@@ -300,4 +310,170 @@ test('Word в PDF: встроенный движок', async () => {
   assert.match(text, /Отчёт о проверке конвертации/)
   assert.match(text, /Позиция 80/)
   assert.match(text, /Альбомная страница/)
+})
+
+test('мгновенно завершённое задание (диапазон вне документа) не теряет событие о завершении', async () => {
+  const [text] = await inspect([join(fx, 'text.pdf')])
+  const dir = join(outDir, 'split-outside')
+  // Задание без единого await: прогресс «finished» уходит раньше ответа на startJob.
+  const r = await page.evaluate(
+    (job) =>
+      new Promise((resolve) => {
+        const id = 'race-test-1'
+        let finished = null
+        let replied = null
+        const off = window.pdf.onJobProgress((p) => {
+          if (p.jobId === id && p.finished) {
+            finished = p
+            off()
+            if (replied) resolve({ finished, replied })
+          }
+        })
+        window.pdf.startJob({ ...job, jobId: id }).then((x) => {
+          replied = x
+          if (finished) resolve({ finished, replied })
+        })
+        setTimeout(() => resolve({ finished, replied, timeout: true }), 10_000)
+      }),
+    { kind: 'split', mode: 'ranges', ranges: '50-60', combine: false, output: { mode: 'folder', dir }, files: [jf(text)] }
+  )
+  assert.ok(!r.timeout, 'задание завершилось')
+  assert.equal(r.replied, 'race-test-1', 'main-процесс принял id интерфейса')
+  assert.equal(r.finished.finished, true)
+  assert.equal(r.finished.succeeded, 0)
+})
+
+test('объединение: файл без пароля помечается «locked», а не ошибкой', async () => {
+  const list = await inspect([join(fx, 'text.pdf'), join(fx, 'locked.pdf')])
+  const { files, job } = await runJob({
+    kind: 'merge',
+    fileName: 'merged_locked.pdf',
+    output: { mode: 'folder', dir: join(outDir, 'merge-locked') },
+    files: list.map((e) => jf(e))
+  })
+  const [text, locked] = list
+  assert.equal(files[locked.id].status, 'locked', files[locked.id].message)
+  assert.equal(files[text.id].status, 'ready')
+  assert.equal(job.failed, 1)
+})
+
+test('имена: «%d» и точки в путях, имена устройств Windows', async () => {
+  const src = join(outDir, '100%done')
+  mkdirSync(src, { recursive: true })
+  execFileSync('cp', [join(fx, 'text.pdf'), join(src, 'Договор 1.2.pdf')])
+  const [e] = await inspect([join(src, 'Договор 1.2.pdf')])
+  const r1 = await runJob({ kind: 'split', mode: 'all', combine: false, output: { mode: 'source' }, files: [jf(e)] })
+  assert.equal(r1.files[e.id].status, 'done', r1.files[e.id].message)
+  assert.equal(r1.files[e.id].outputPath, join(src, 'Договор 1.2_split'))
+  assert.equal(readdirSync(join(src, 'Договор 1.2_split')).length, 12)
+  // повторно — папка с суффиксом в конце имени, а не «Договор 1 (2).2_split»
+  const r2 = await runJob({ kind: 'split', mode: 'all', combine: false, output: { mode: 'source' }, files: [jf(e)] })
+  assert.equal(r2.files[e.id].outputPath, join(src, 'Договор 1.2_split (2)'))
+
+  const dir = join(outDir, 'names')
+  const [a, b] = await inspect([join(fx, 'text.pdf'), join(fx, 'scan.pdf')])
+  const m1 = await runJob({ kind: 'merge', fileName: 'nul', output: { mode: 'folder', dir }, files: [jf(a), jf(b)] })
+  assert.equal(m1.job.outputPath, join(dir, '_nul.pdf'))
+  const m2 = await runJob({ kind: 'merge', fileName: '.pdf', output: { mode: 'folder', dir }, files: [jf(a), jf(b)] })
+  assert.equal(m2.job.outputPath, join(dir, 'merged_document.pdf'))
+  const m3 = await runJob({ kind: 'merge', fileName: '.pdf', output: { mode: 'folder', dir }, files: [jf(a), jf(b)] })
+  assert.equal(m3.job.outputPath, join(dir, 'merged_document (2).pdf'))
+})
+
+/** Структура .docx через python-docx: абзацы, разделы, рисунки. */
+function readDocx(p) {
+  const script = `
+import json, sys, docx
+d = docx.Document(sys.argv[1])
+paras = [{"text": p.text, "align": str(p.alignment), "bold": any(r.bold for r in p.runs if r.text.strip())} for p in d.paragraphs if p.text.strip()]
+secs = [{"w": s.page_width.pt, "h": s.page_height.pt} for s in d.sections]
+print(json.dumps({"paras": paras, "sections": secs, "images": len(d.inline_shapes), "title": d.core_properties.title}))
+`
+  return JSON.parse(execFileSync('python3', ['-c', script, p]).toString())
+}
+
+/** Документ открывается LibreOffice — проверка, что .docx корректен. */
+function docxPages(p, dir) {
+  execFileSync('soffice', ['--headless', '--convert-to', 'pdf', '--outdir', dir, p], { stdio: 'ignore', timeout: 120_000 })
+  return pages(join(dir, p.split('/').pop().replace(/\.docx$/, '.pdf')))
+}
+
+test('PDF в Word: встроенный движок', async () => {
+  const [rich, text, scan] = await inspect([join(fx, 'rich.pdf'), join(fx, 'text.pdf'), join(fx, 'scan.pdf')])
+  const dir = join(outDir, 'pdf2word-builtin')
+  const { files, job } = await runJob({
+    kind: 'pdf2word',
+    engine: 'builtin',
+    output: { mode: 'folder', dir },
+    files: [jf(rich), jf(text), jf(scan)]
+  })
+  for (const e of [rich, text, scan]) assert.equal(files[e.id].status, 'done', `${e.name}: ${files[e.id].message ?? ''}`)
+  assert.equal(job.succeeded, 3)
+  assert.equal(files[rich.id].outputPath, join(dir, 'rich.docx'))
+
+  const d = readDocx(join(dir, 'rich.docx'))
+  const all = d.paras.map((p) => p.text).join('\n')
+  assert.equal(d.sections.length, 2, 'раздел на каждую страницу')
+  assert.ok(d.sections[1].w > d.sections[1].h, 'вторая страница альбомная')
+  assert.ok(Math.abs(d.sections[0].w - 595.3) < 1, `A4: ${d.sections[0].w}`)
+  const title = d.paras.find((p) => /Отчёт о конвертации|Conversion report/.test(p.text))
+  assert.ok(title, all)
+  assert.ok(title.bold, 'заголовок жирный')
+  assert.match(title.align, /CENTER/)
+  assert.ok(d.paras.some((p) => /Важный вывод|Key finding/.test(p.text) && p.bold), 'жирный подзаголовок')
+  // абзац собран из нескольких строк, а не разбит построчно
+  const first = d.paras.find((p) => /^(Первый абзац|The first paragraph)/.test(p.text))
+  assert.ok(first && first.text.length > 200 && /#1\.$/.test(first.text), first?.text)
+  assert.ok(/Текст после рисунка|Text after the picture/.test(all))
+  assert.equal(d.images, 1, 'рисунок перенесён')
+  assert.match(d.title ?? '', /Отчёт для конвертации|Conversion report/)
+
+  const t = readDocx(join(dir, 'text.docx'))
+  assert.equal(t.sections.length, 12)
+  assert.ok(t.paras.some((p) => /Line 39: lorem ipsum dolor sit amet, consectetur adipiscing elit 11-39/.test(p.text)))
+  const s = readDocx(join(dir, 'scan.docx'))
+  assert.equal(s.images, 4, 'страницы-сканы сохранены картинками')
+
+  const check = join(dir, 'check')
+  assert.ok(docxPages(join(dir, 'rich.docx'), check) >= 2, 'документ открывается в LibreOffice')
+  assert.ok(!readdirSync(dir).some((n) => n.startsWith('.pdfstudio')), 'временные файлы убраны')
+})
+
+test('PDF в Word: пароль и LibreOffice', async () => {
+  const [locked] = await inspect([join(fx, 'rich-locked.pdf')])
+  assert.equal(locked.info.needsPassword, true)
+  const dir = join(outDir, 'pdf2word-locked')
+  const r0 = await runJob({ kind: 'pdf2word', engine: 'builtin', output: { mode: 'folder', dir }, files: [jf(locked)] })
+  assert.equal(r0.files[locked.id].status, 'locked', r0.files[locked.id].message)
+  for (const engine of ['builtin', 'libreoffice']) {
+    const { files } = await runJob({
+      kind: 'pdf2word',
+      engine,
+      output: { mode: 'folder', dir: join(dir, engine) },
+      files: [jf(locked, { password: 'secret' })]
+    })
+    assert.equal(files[locked.id].status, 'done', `${engine}: ${files[locked.id].message ?? ''}`)
+    const xml = execFileSync('unzip', ['-p', files[locked.id].outputPath, 'word/document.xml']).toString()
+    assert.match(xml, /Важный вывод|Key finding/, engine)
+    assert.ok(!readdirSync(join(dir, engine)).some((n) => n.startsWith('.pdfstudio')), `${engine}: временные файлы убраны`)
+  }
+})
+
+test('миниатюры: документ на 5000 страниц — в DOM только видимые', async () => {
+  const big = join(outDir, 'big.pdf')
+  execFileSync('qpdf', ['--empty', '--pages', ...Array(417).fill(join(fx, 'text.pdf')), '--', big])
+  await app.evaluate(({ dialog }, f) => {
+    dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [f] })
+  }, big)
+  await page.click('.tool-card:has-text("Разделить PDF")')
+  await page.click('text=Визуальный выбор')
+  await page.click('text=Выбрать PDF файлы')
+  await page.waitForSelector('.thumb img', { timeout: 30_000 })
+  await page.$eval('.thumbs', (el) => (el.scrollTop = el.scrollHeight / 2))
+  await page.waitForFunction(() => document.querySelectorAll('.thumb img').length > 5, null, { timeout: 30_000 })
+  const { nodes, first } = await page.$$eval('.thumb', (els) => ({ nodes: els.length, first: Number(els[0].textContent) }))
+  assert.ok(nodes > 0 && nodes < 120, `узлов в DOM: ${nodes}`)
+  assert.ok(first > 2000, `видна середина документа: ${first}`)
+  await page.click('text=Назад')
+  await page.waitForSelector('.tool-card')
 })

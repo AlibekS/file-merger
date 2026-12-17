@@ -23,6 +23,7 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node scripts/fetch-win-engines.mjs
+      - run: node scripts/check-win-engines.mjs
       - run: npx electron-vite build
       # Версия установщика и имён файлов = версия релиза (поле запуска или тег без «v»),
       # а не то, что записано в package.json.

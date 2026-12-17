@@ -431,7 +431,8 @@ input[type='range']::-webkit-slider-thumb {
   display: flex;
   flex-direction: column;
   align-items: center;
-  justify-content: center;
+  /* safe: если карточки не помещаются по высоте, верх не обрезается, а появляется прокрутка */
+  justify-content: safe center;
   padding: 24px 28px 48px;
   animation: fade-in 0.4s var(--ease);
 }
@@ -450,12 +451,19 @@ input[type='range']::-webkit-slider-thumb {
   text-align: center;
   max-width: 560px;
 }
+/* Пять карточек: три в первом ряду и две по центру во втором (сетка из шести колонок). */
 .cards {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 20px;
   width: 100%;
-  max-width: 1240px;
+  max-width: 1120px;
+}
+.cards > .tool-card {
+  grid-column: span 2;
+}
+.cards > .tool-card:nth-child(4) {
+  grid-column: 2 / span 2;
 }
 @media (max-width: 1180px) {
   .cards {
@@ -475,6 +483,10 @@ input[type='range']::-webkit-slider-thumb {
   .cards {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
+  .cards > .tool-card,
+  .cards > .tool-card:nth-child(4) {
+    grid-column: auto;
+  }
 }
 @media (max-width: 620px) {
   .cards {
@@ -483,8 +495,8 @@ input[type='range']::-webkit-slider-thumb {
 }
 .tool-card {
   text-align: left;
-  padding: 34px 32px 36px;
-  min-height: 300px;
+  padding: 28px 30px 30px;
+  min-height: 230px;
   display: flex;
   flex-direction: column;
   align-items: flex-start;
@@ -512,7 +524,7 @@ input[type='range']::-webkit-slider-thumb {
 .tool-card svg {
   width: 56px;
   height: 56px;
-  margin-bottom: 30px;
+  margin-bottom: 24px;
   transition: transform 0.35s var(--ease);
 }
 .tool-card:hover svg {
@@ -1224,8 +1236,20 @@ input[type='range']::-webkit-slider-thumb {
 .track-lg.done i {
   background: linear-gradient(90deg, #5cc48a, var(--ok));
 }
-.track-lg.done i::after {
+.track-lg.done i::after,
+.track-lg.failed i::after,
+.track-lg.partial i::after,
+.track-lg.muted i::after {
   display: none;
+}
+.track-lg.failed i {
+  background: linear-gradient(90deg, #f08a8a, var(--danger));
+}
+.track-lg.partial i {
+  background: linear-gradient(90deg, #f6c46b, var(--warn));
+}
+.track-lg.muted i {
+  background: rgba(127, 127, 127, 0.45);
 }
 @keyframes shimmer {
   from {
@@ -1279,16 +1303,18 @@ input[type='range']::-webkit-slider-thumb {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Виртуализированная сетка: размеры колонок и рядов считает Thumbs.tsx (128px, промежутки 14/18, поля 16). */
 .thumbs {
   flex: 1;
+  min-height: 0;
   overflow-y: auto;
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(128px, 1fr));
-  gap: 18px 14px;
-  padding: 16px;
-  align-content: start;
+  position: relative;
+}
+.thumbs-inner {
+  position: relative;
 }
 .thumb {
+  position: absolute;
   border: 0;
   background: none;
   padding: 0;
