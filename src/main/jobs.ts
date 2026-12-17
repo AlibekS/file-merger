@@ -8,7 +8,8 @@ import type { FileProgress, JobFile, JobProgress, JobRequest, FileStatus } from 
 import { compressFile, mergeFiles, splitAllPages, extractRanges, PasswordError, MergeInputError } from './engine'
 import { CancelledError, runPool } from './proc'
 import { WordSession, convertBuiltin, convertWithLibreOffice, engineConcurrency, findLibreOffice } from './word'
-import { uniquePath, release, stem, ensureDir, sanitizeFileName, rmDirIfEmpty } from './fsutil'
+import { convertPdfToWord, pdfWordConcurrency } from './pdfword'
+import { uniquePath, release, stem, ensureDir, sanitizeFileName, rmDirIfEmpty, samePath } from './fsutil'
 import { parseRanges, clampRanges, pagesToRanges, rangeLabel, type PageRange } from '../shared/ranges'
 
 interface ActiveJob {
@@ -60,10 +61,14 @@ export function poolBudget(): number {
   return Math.min(2048 * MB, Math.max(512 * MB, Math.floor(totalmem() / 8)))
 }
 
+const FINAL: FileStatus[] = ['done', 'optimal', 'error', 'skipped', 'locked', 'cancelled']
+
 class Reporter {
   private queue = new Map<string, FileProgress>()
   private timer: NodeJS.Timeout | null = null
   private fractions = new Map<string, number>()
+  /** Последний статус каждого файла — для итога «успешно / с ошибкой». */
+  private last = new Map<string, FileStatus>()
   done = 0
 
   constructor(
@@ -77,7 +82,8 @@ class Reporter {
     this.queue.set(fileId, { ...prev, jobId: this.jobId, fileId, status, ...extra })
     if (status === 'processing') this.fractions.set(fileId, extra.fraction ?? 0)
     else this.fractions.delete(fileId)
-    if (['done', 'optimal', 'error', 'skipped', 'locked', 'cancelled'].includes(status)) this.done++
+    this.last.set(fileId, status)
+    if (FINAL.includes(status)) this.done++
     this.schedule()
   }
 
@@ -96,6 +102,17 @@ class Reporter {
     let partial = 0
     for (const f of this.fractions.values()) partial += f
     return Math.min(1, (this.done + partial) / Math.max(1, this.total))
+  }
+
+  /** Итог по файлам для финального события. */
+  summary(): Pick<JobProgress, 'succeeded' | 'failed'> {
+    let succeeded = 0
+    let failed = 0
+    for (const s of this.last.values()) {
+      if (s === 'done' || s === 'optimal') succeeded++
+      else if (s === 'error' || s === 'locked') failed++
+    }
+    return { succeeded, failed }
   }
 
   flush(final?: Partial<JobProgress>): void {
@@ -128,8 +145,15 @@ function outDirFor(file: JobFile, req: JobRequest): string {
   return req.output.mode === 'folder' && req.output.dir ? req.output.dir : dirname(file.path)
 }
 
+/** Идентификатор задания: предложенный интерфейсом (если он корректен и свободен) или новый. */
+function jobIdFor(req: JobRequest): string {
+  const wanted = req.jobId
+  if (typeof wanted === 'string' && /^[\w-]{1,64}$/.test(wanted) && !jobs.has(wanted)) return wanted
+  return `job${++jobCounter}`
+}
+
 export function startJob(wc: WebContents, req: JobRequest): string {
-  const id = `job${++jobCounter}`
+  const id = jobIdFor(req)
   const controller = new AbortController()
   const signal = controller.signal
   const weight = { of: (f: JobFile): number => f.size || 0, budget: poolBudget() }
@@ -139,7 +163,7 @@ export function startJob(wc: WebContents, req: JobRequest): string {
 
   const finish = (extra: Partial<JobProgress> = {}): void => {
     jobs.delete(id)
-    rep.flush({ finished: true, cancelled: signal.aborted, ...extra })
+    rep.flush({ finished: true, cancelled: signal.aborted, ...rep.summary(), ...extra })
     if (jobs.size === 0) for (const cb of idleListeners) cb()
   }
 
@@ -154,10 +178,12 @@ export function startJob(wc: WebContents, req: JobRequest): string {
         async (f) => {
           const dir = outDirFor(f, req)
           let name = `${stem(f.path)}.pdf`
-          if (req.output.mode === 'source' || join(dir, name) === f.path) name = `${stem(f.path)}_compressed.pdf`
-          const target = uniquePath(dir, name)
+          // samePath: «Doc.PDF» и «c:\…» против «C:\…» в Windows — тот же файл, что и исходный.
+          if (req.output.mode === 'source' || samePath(join(dir, name), f.path)) name = `${stem(f.path)}_compressed.pdf`
+          let target: string | null = null
           rep.file(f.id, 'processing', { fraction: 0 })
           try {
+            target = uniquePath(dir, name)
             await ensureDir(dir)
             const r = await compressFile(f.path, target, req.preset, {
               password: f.password,
@@ -174,7 +200,7 @@ export function startJob(wc: WebContents, req: JobRequest): string {
             const { status, message } = errorStatus(e)
             rep.file(f.id, status, { message })
           } finally {
-            release(target)
+            if (target) release(target)
           }
         },
         signal,
@@ -195,9 +221,10 @@ export function startJob(wc: WebContents, req: JobRequest): string {
           async (f) => {
             const dir = outDirFor(f, req)
             lastDir = dir
-            const target = uniquePath(dir, `${stem(f.path)}.pdf`)
+            let target: string | null = null
             rep.file(f.id, 'processing', { fraction: 0 })
             try {
+              target = uniquePath(dir, `${stem(f.path)}.pdf`)
               await ensureDir(dir)
               if (session) await session.convert(f.path, target, signal)
               else if (engine === 'libreoffice') {
@@ -209,7 +236,47 @@ export function startJob(wc: WebContents, req: JobRequest): string {
               const { status, message } = errorStatus(e)
               rep.file(f.id, status === 'locked' ? 'error' : status, { message })
             } finally {
-              release(target)
+              if (target) release(target)
+            }
+          },
+          signal
+        )
+      } finally {
+        await session?.close()
+      }
+      return { outputDir: req.output.mode === 'folder' ? req.output.dir : lastDir }
+    }
+
+    if (req.kind === 'pdf2word') {
+      const engine = req.engine
+      const soffice = engine === 'libreoffice' ? findLibreOffice() : null
+      const session = engine === 'word' ? new WordSession() : null
+      let lastDir: string | undefined
+      try {
+        await runPool(
+          req.files,
+          pdfWordConcurrency(engine),
+          async (f) => {
+            const dir = outDirFor(f, req)
+            lastDir = dir
+            let target: string | null = null
+            rep.file(f.id, 'processing', { fraction: 0 })
+            try {
+              target = uniquePath(dir, `${stem(f.path)}.docx`)
+              await ensureDir(dir)
+              await convertPdfToWord(
+                engine,
+                f,
+                target,
+                { session, soffice, fileUrl: `pdfstudio://file/${encodeURIComponent(f.path)}` },
+                { password: f.password, signal, onFraction: (x) => rep.fraction(f.id, x) }
+              )
+              rep.file(f.id, 'done', { outputSize: (await stat(target)).size, outputPath: target })
+            } catch (e) {
+              const { status, message } = errorStatus(e)
+              rep.file(f.id, status, { message })
+            } finally {
+              if (target) release(target)
             }
           },
           signal
@@ -222,11 +289,12 @@ export function startJob(wc: WebContents, req: JobRequest): string {
 
     if (req.kind === 'merge') {
       const dir = outDirFor(req.files[0], req)
-      await ensureDir(dir)
-      const target = uniquePath(dir, sanitizeFileName(req.fileName, 'merged_document.pdf'))
+      let target: string | null = null
       for (const f of req.files) rep.file(f.id, 'processing', { fraction: 0 })
       rep.done = 0
       try {
+        await ensureDir(dir)
+        target = uniquePath(dir, sanitizeFileName(req.fileName, 'merged_document.pdf'))
         const size = await mergeFiles(req.files, target, {
           signal,
           onFraction: (x) => rep.fraction('__merge', x)
@@ -240,8 +308,9 @@ export function startJob(wc: WebContents, req: JobRequest): string {
         const bad = e instanceof MergeInputError ? req.files.find((f) => f.path === e.path) : undefined
         if (bad) {
           // Виноват конкретный файл — ошибкой помечаем только его, остальные возвращаем в «готов».
+          // Неверный или отсутствующий пароль — «locked»: в строке файла появится поле для пароля.
           for (const f of req.files) {
-            if (f === bad) rep.file(f.id, 'error', { message })
+            if (f === bad) rep.file(f.id, (e as MergeInputError).locked ? 'locked' : 'error', { message })
             else rep.file(f.id, 'ready')
           }
         } else {
@@ -250,11 +319,12 @@ export function startJob(wc: WebContents, req: JobRequest): string {
         rep.done = 1
         return {}
       } finally {
-        release(target)
+        if (target) release(target)
       }
     }
 
     // split
+    if (req.kind !== 'split') throw new Error('Неизвестный тип задания')
     const parsed = req.mode === 'ranges' ? parseRanges(req.ranges ?? '') : null
     let lastDir: string | undefined
     await runPool(
@@ -267,14 +337,14 @@ export function startJob(wc: WebContents, req: JobRequest): string {
         rep.file(f.id, 'processing', { fraction: 0 })
         const reservedPaths: string[] = []
         let folderMade: string | undefined
-        const reserve = (d: string, n: string): string => {
-          const p = uniquePath(d, n)
+        const reserve = (d: string, n: string, folder = false): string => {
+          const p = uniquePath(d, n, { folder })
           reservedPaths.push(p)
           return p
         }
         try {
           if (req.mode === 'all') {
-            const folder = reserve(dir, `${base}_split`)
+            const folder = reserve(dir, `${base}_split`, true)
             folderMade = folder
             const outs = await splitAllPages(f.path, folder, {
               password: f.password,
@@ -302,7 +372,7 @@ export function startJob(wc: WebContents, req: JobRequest): string {
             await extractRanges(f.path, ranges, target, { password: f.password, signal })
             rep.file(f.id, 'done', { outputPath: target, outputCount: 1 })
           } else {
-            const folder = reserve(dir, `${base}_split`)
+            const folder = reserve(dir, `${base}_split`, true)
             folderMade = folder
             await ensureDir(folder)
             for (let i = 0; i < ranges.length; i++) {

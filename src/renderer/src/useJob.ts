@@ -2,6 +2,10 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import type { JobProgress, JobRequest } from '../../shared/types'
 import type { FilesApi } from './useFiles'
 
+let seq = 0
+/** Идентификатор задания создаётся здесь, до запуска: см. JobBase.jobId. */
+const newJobId = (): string => `ui-${Date.now().toString(36)}-${(seq++).toString(36)}-${Math.random().toString(36).slice(2, 8)}`
+
 export function useJob(files: FilesApi) {
   const [jobId, setJobId] = useState<string | null>(null)
   const [progress, setProgress] = useState<JobProgress | null>(null)
@@ -33,13 +37,25 @@ export function useJob(files: FilesApi) {
     async (req: JobRequest) => {
       if (starting.current || idRef.current) return
       starting.current = true
+      // id известен заранее: событие о завершении, пришедшее раньше ответа startJob
+      // (задание без единого await), не потеряется.
+      const id = newJobId()
+      idRef.current = id
+      setJobId(id)
       try {
         files.resetForRun(req.files.map((f) => f.id))
-        setProgress({ jobId: '', done: 0, total: req.kind === 'merge' ? 1 : req.files.length, fraction: 0, finished: false })
-        const id = await window.pdf.startJob(req)
-        idRef.current = id
-        setJobId(id)
+        setProgress({ jobId: id, done: 0, total: req.kind === 'merge' ? 1 : req.files.length, fraction: 0, finished: false })
+        const actual = await window.pdf.startJob({ ...req, jobId: id })
+        if (actual !== id && idRef.current === id) {
+          // main-процесс выдал другой id (старая версия или конфликт) — следим за ним
+          idRef.current = actual
+          setJobId(actual)
+        }
       } catch (e) {
+        if (idRef.current === id) {
+          idRef.current = null
+          setJobId(null)
+        }
         setProgress(null)
         throw e
       } finally {

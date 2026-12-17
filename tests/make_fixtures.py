@@ -125,3 +125,45 @@ if Document:
         f.write(bytes([0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) + b'\0' * 504)
     with open(f'{wd}/~$report.docx', 'wb') as f:
         f.write(b'lock file')
+
+# 7. Документ для «PDF в Word»: кириллица, заголовок по центру, жирный текст, абзацы, рисунок,
+#    вторая страница альбомная. Шрифты DejaVu (если есть в системе), иначе — Helvetica.
+from reportlab.pdfbase import pdfmetrics
+from reportlab.pdfbase.ttfonts import TTFont
+from reportlab.lib.pagesizes import landscape
+fonts = {'regular': 'Helvetica', 'bold': 'Helvetica-Bold'}
+for path, key, name in [('/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf', 'regular', 'DejaVuSerif'),
+                        ('/usr/share/fonts/truetype/dejavu/DejaVuSerif-Bold.ttf', 'bold', 'DejaVuSerif-Bold')]:
+    if os.path.exists(path):
+        pdfmetrics.registerFont(TTFont(name, path)); fonts[key] = name
+cyr = fonts['regular'] != 'Helvetica'
+c = canvas.Canvas(f'{out}/rich.pdf', pagesize=A4)
+c.setTitle('Отчёт для конвертации' if cyr else 'Conversion report')
+title = 'Отчёт о конвертации' if cyr else 'Conversion report'
+c.setFont(fonts['bold'], 20); c.drawCentredString(A4[0] / 2, 780, title)
+c.setFont(fonts['regular'], 11)
+words = ('Первый абзац документа содержит обычный текст, который переносится по строкам ' if cyr else
+         'The first paragraph contains ordinary text wrapped across several lines ') * 3
+def wrap(text, width, font, size):
+    out, line = [], ''
+    for w in text.split():
+        t = (line + ' ' + w).strip()
+        if pdfmetrics.stringWidth(t, font, size) > width: out.append(line); line = w
+        else: line = t
+    return out + ([line] if line else [])
+y = 740
+for para in range(2):
+    for ln in wrap(words + f'#{para + 1}.', A4[0] - 144, fonts['regular'], 11):
+        c.drawString(72, y, ln); y -= 14
+    y -= 12
+c.setFont(fonts['bold'], 12); c.drawString(72, y, 'Важный вывод' if cyr else 'Key finding'); y -= 30
+img = photo(600, 300, 7)
+buf = io.BytesIO(); img.save(buf, 'JPEG', quality=85); buf.seek(0)
+c.drawImage(ImageReader(buf), 72, y - 150, width=300, height=150); y -= 180
+c.setFont(fonts['regular'], 11); c.drawString(72, y, 'Текст после рисунка' if cyr else 'Text after the picture')
+c.showPage()
+c.setPageSize(landscape(A4))
+c.setFont(fonts['regular'], 14); c.drawString(72, 500, 'Альбомная страница' if cyr else 'Landscape page')
+c.showPage()
+c.save()
+subprocess.run(['qpdf', '--encrypt', 'secret', 'owner', '256', '--', f'{out}/rich.pdf', f'{out}/rich-locked.pdf'], check=True)

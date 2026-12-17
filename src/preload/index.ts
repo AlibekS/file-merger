@@ -8,13 +8,15 @@ function subscribe<T>(channel: string, cb: (v: T) => void): () => void {
 }
 
 const api: PdfApi = {
+  platform: process.platform,
   tools: () => ipcRenderer.invoke('app:tools'),
   pickFiles: (kind) => ipcRenderer.invoke('dialog:files', kind),
   pickFolder: () => ipcRenderer.invoke('dialog:folder'),
   resolvePaths: (paths, kind) => ipcRenderer.invoke('files:resolve', paths, kind),
-  inspect: (files) => ipcRenderer.invoke('files:inspect', files),
+  inspect: (files, scope) => ipcRenderer.invoke('files:inspect', files, scope),
   onInfo: (cb) => subscribe('files:info', cb),
-  sample: (files) => ipcRenderer.invoke('files:sample', files),
+  sample: (files, scope) => ipcRenderer.invoke('files:sample', files, scope),
+  forget: (scope, ids) => ipcRenderer.invoke('files:forget', scope, ids),
   onRatios: (cb) => subscribe('files:ratios', cb),
   startJob: (job) => ipcRenderer.invoke('job:start', job),
   cancelJob: (id) => ipcRenderer.invoke('job:cancel', id),
@@ -24,6 +26,7 @@ const api: PdfApi = {
   showInFolder: (p) => ipcRenderer.invoke('shell:show', p),
   openPath: (p) => ipcRenderer.invoke('shell:open', p),
   setAppearance: (opts) => ipcRenderer.invoke('app:appearance', opts),
+  onGlassFallback: (cb) => subscribe('app:glass-fallback', cb),
   getPathForFile: (file) => webUtils.getPathForFile(file),
   fileUrl: (path) => `pdfstudio://file/${encodeURIComponent(path)}`
 }

@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <!-- Скрытая страница встроенного конвертера PDF → Word: читает только выбранный файл через pdfstudio://. -->
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data: blob:; connect-src 'self' pdfstudio: ws: http://localhost:*; worker-src 'self' blob:"
+    />
+    <title>pdf</title>
+  </head>
+  <body>
+    <script type="module" src="./src/pdf-extract.ts"></script>
+  </body>
+</html>

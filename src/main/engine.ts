@@ -5,7 +5,7 @@ import { Worker } from 'node:worker_threads'
 import { join, sep } from 'node:path'
 import { tmpdir } from 'node:os'
 import { randomBytes } from 'node:crypto'
-import { stat, readdir, rename, copyFile } from 'node:fs/promises'
+import { stat, readdir, copyFile } from 'node:fs/promises'
 import { findTools } from './tools'
 import { run, runQpdf, CancelledError } from './proc'
 import { scanPdf } from './scanner'
@@ -76,6 +76,18 @@ function runWorker<T>(task: WorkerTask, signal?: AbortSignal, onProgress?: (f: n
 
 const pw = (password?: string): string[] => (password ? [`--password=${password}`] : [])
 
+/**
+ * Аргументы шифрования AES-256. Позиционная форма «--encrypt user owner 256 --» ломается на паролях,
+ * начинающихся с «-» (qpdf принимает их за ключ) или «@» (вложенный @argfile), — для них
+ * используется форма с явными ключами (qpdf ≥ 11).
+ */
+function encryptArgs(password: string): string[] {
+  if (/^[-@]/.test(password)) {
+    return ['--encrypt', `--user-password=${password}`, `--owner-password=${password}`, '--bits=256', '--']
+  }
+  return ['--encrypt', password, password, '256', '--']
+}
+
 function qpdfFailed(r: { code: number | null }): boolean {
   // 0 — успех, 3 — успех с предупреждениями (например, восстановленный повреждённый файл)
   return r.code !== 0 && r.code !== 3
@@ -95,13 +107,15 @@ function explainQpdf(stderr: string): Error {
 }
 
 /** Ищет в сообщениях qpdf входной файл, на котором он остановился. */
-function culpritPath(stderr: string, paths: string[]): string | null {
-  const lines = stderr.split('\n').map((l) => l.trim()).filter(Boolean)
+export function culpritPath(stderr: string, paths: string[]): string | null {
+  // В Windows регистр в путях не значим: сравниваем без учёта регистра.
+  const fold = process.platform === 'win32' ? (s: string): string => s.toLowerCase() : (s: string): string => s
+  const lines = stderr.split('\n').map((l) => fold(l.trim())).filter(Boolean)
   const errors = lines.filter((l) => !/^WARNING/i.test(l))
   for (const group of [errors, lines]) {
     for (let i = group.length - 1; i >= 0; i--) {
       let best: string | null = null
-      for (const p of paths) if (group[i].includes(p) && (!best || p.length > best.length)) best = p
+      for (const p of paths) if (group[i].includes(fold(p)) && (!best || p.length > best.length)) best = p
       if (best) return best
     }
   }
@@ -110,7 +124,7 @@ function culpritPath(stderr: string, paths: string[]): string | null {
 
 // ───────────────────────── анализ ─────────────────────────
 
-export async function inspect(id: string, path: string, password?: string): Promise<FileInfo> {
+export async function inspect(id: string, path: string, password?: string, signal?: AbortSignal): Promise<FileInfo> {
   const { qpdf } = findTools()
   const info: FileInfo = { id, pages: null, needsPassword: false }
   try {
@@ -120,18 +134,18 @@ export async function inspect(id: string, path: string, password?: string): Prom
   }
 
   if (qpdf) {
-    const req = await runQpdf(qpdf, ['--requires-password', path])
+    const req = await runQpdf(qpdf, ['--requires-password', path], { signal })
     if (req.code === 0) {
       // нужен пароль на открытие
       if (!password) return { ...info, needsPassword: true }
-      const r = await runQpdf(qpdf, [...pw(password), '--show-npages', path])
+      const r = await runQpdf(qpdf, [...pw(password), '--show-npages', path], { signal })
       if (qpdfFailed(r)) {
         if (/invalid password/i.test(r.stderr)) return { ...info, needsPassword: true, passwordOk: false }
         return { ...info, error: explainQpdf(r.stderr).message }
       }
       return { ...info, passwordOk: true, pages: parseInt(r.stdout, 10) || null }
     }
-    const r = await runQpdf(qpdf, ['--show-npages', path])
+    const r = await runQpdf(qpdf, ['--show-npages', path], { signal })
     if (qpdfFailed(r)) return { ...info, error: explainQpdf(r.stderr).message }
     info.pages = parseInt(r.stdout, 10) || null
     return info
@@ -148,7 +162,7 @@ export async function inspect(id: string, path: string, password?: string): Prom
     info.pages = info.stats.pageHint
   } else if (info.stats.fileSize < 300 * 1024 * 1024) {
     try {
-      info.pages = await runWorker<number>({ op: 'count', path })
+      info.pages = await runWorker<number>({ op: 'count', path }, signal)
     } catch (e) {
       if (e instanceof PasswordError) return { ...info, needsPassword: true }
       console.warn('pdf-lib:', (e as Error).message)
@@ -258,7 +272,7 @@ async function qpdfOptimize(
     qpdf,
     [
       ...pw(password),
-      ...(encryptWith ? ['--encrypt', encryptWith, encryptWith, '256', '--'] : ['--decrypt']),
+      ...(encryptWith ? encryptArgs(encryptWith) : ['--decrypt']),
       ...(onFraction ? ['--progress'] : []),
       '--object-streams=generate',
       '--compress-streams=y',
@@ -426,21 +440,22 @@ export async function splitAllPages(
   const { qpdf } = findTools()
   await ensureDir(outDir)
   if (qpdf) {
-    const work = join(outDir, `.split-${Date.now().toString(36)}`)
+    const work = join(outDir, `.split-${randomBytes(4).toString('hex')}`)
     await ensureDir(work)
     try {
-      const r = await runQpdf(
-        qpdf,
-        [...pw(opts.password), '--decrypt', '--split-pages=1', input, join(work, 'page_%d.pdf')],
-        { signal: opts.signal }
-      )
+      // qpdf подставляет номер страницы вместо «%d» в шаблоне выходного имени — в том числе в пути
+      // к папке («C:\\100%done\\…»). Поэтому пишем относительное имя, а папку задаём рабочим каталогом.
+      const r = await runQpdf(qpdf, [...pw(opts.password), '--decrypt', '--split-pages=1', input, 'page_%d.pdf'], {
+        signal: opts.signal,
+        cwd: work
+      })
       if (qpdfFailed(r)) throw explainQpdf(r.stderr)
       const names = (await readdir(work)).filter((n) => /^page_\d+\.pdf$/.test(n))
       const outs: string[] = []
       for (const n of names) {
         const num = Number(/(\d+)/.exec(n)![1])
         const target = join(outDir, `page_${pad(num)}.pdf`)
-        await rename(join(work, n), target)
+        await commit(join(work, n), target)
         outs.push(target)
       }
       return outs.sort()
@@ -481,6 +496,14 @@ export async function extractRanges(
   } finally {
     await safeRm(tmp)
   }
+}
+
+/** Расшифровывает PDF во временный файл (для движков, которые не умеют открывать PDF с паролем). */
+export async function decryptPdf(input: string, output: string, password: string, signal?: AbortSignal): Promise<void> {
+  const { qpdf } = findTools()
+  if (!qpdf) throw new PasswordError('Для зашифрованных файлов нужен qpdf')
+  const r = await runQpdf(qpdf, [...pw(password), '--decrypt', input, output], { signal })
+  if (qpdfFailed(r)) throw explainQpdf(r.stderr)
 }
 
 // ───────────────────────── пробное сжатие для прогноза ─────────────────────────

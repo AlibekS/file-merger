@@ -34,6 +34,14 @@ type Action =
   | { type: 'ratios'; list: { id: string; ratios: Record<CompressPreset, number> | null }[] }
   | { type: 'resetForRun'; ids: string[] }
 
+/**
+ * Ключ пути для поиска дубликатов: в Windows регистр не значим («Report.pdf» и «report.pdf» — один файл).
+ * Пути приходят из main-процесса уже абсолютными.
+ */
+export function pathKey(p: string): string {
+  return window.pdf.platform === 'win32' ? p.replace(/\//g, '\\').toLowerCase() : p
+}
+
 function statusFromInfo(info: FileInfo): FileStatus {
   if (info.error) return 'error'
   if (info.needsPassword && !info.passwordOk) return 'locked'
@@ -43,12 +51,13 @@ function statusFromInfo(info: FileInfo): FileStatus {
 function reducer(state: State, a: Action): State {
   switch (a.type) {
     case 'add': {
-      const known = new Set(state.order.map((id) => state.items[id].path))
+      const known = new Set(state.order.map((id) => pathKey(state.items[id].path)))
       const items = { ...state.items }
       const order = [...state.order]
       for (const e of a.entries) {
-        if (known.has(e.path)) continue
-        known.add(e.path)
+        const key = pathKey(e.path)
+        if (known.has(key)) continue
+        known.add(key)
         items[e.id] = { ...e, status: 'pending' }
         order.push(e.id)
       }
@@ -126,16 +135,31 @@ function reducer(state: State, a: Action): State {
     case 'resetForRun': {
       const items = { ...state.items }
       for (const id of a.ids)
-        items[id] = { ...items[id], status: 'queued', fraction: 0, message: undefined, outputPath: undefined, outputSize: undefined }
+        items[id] = {
+          ...items[id],
+          status: 'queued',
+          fraction: 0,
+          message: undefined,
+          outputPath: undefined,
+          outputSize: undefined,
+          outputCount: undefined
+        }
       return { ...state, items }
     }
   }
 }
 
+let scopeSeq = 0
+
 export function useFiles(kind: FileKind = 'pdf') {
   const [state, dispatch] = useReducer(reducer, { order: [], items: {} })
   const stateRef = useRef(state)
   stateRef.current = state
+  // Владелец фоновых задач (анализ, пробное сжатие) в main-процессе: при очистке списка, удалении
+  // файла и уходе с экрана они отменяются.
+  const scopeRef = useRef<string>('')
+  if (!scopeRef.current) scopeRef.current = `scope-${Date.now().toString(36)}-${(scopeSeq++).toString(36)}`
+  const scope = scopeRef.current
 
   useEffect(() => {
     const offInfo = window.pdf.onInfo((infos) => dispatch({ type: 'info', infos }))
@@ -145,25 +169,32 @@ export function useFiles(kind: FileKind = 'pdf') {
       offRatios()
       offInfo()
       offProg()
+      void window.pdf.forget(scope)
     }
-  }, [])
+  }, [scope])
 
-  const addPaths = useCallback(async (paths: string[]) => {
-    if (!paths.length) return 0
-    const entries = await window.pdf.resolvePaths(paths, kind)
-    const known = new Set(stateRef.current.order.map((id) => stateRef.current.items[id].path))
-    const fresh = entries.filter((e) => !known.has(e.path))
-    dispatch({ type: 'add', entries: fresh })
-    if (fresh.length) void window.pdf.inspect(fresh.map((e) => ({ id: e.id, path: e.path })))
-    return fresh.length
-  }, [kind])
+  const addPaths = useCallback(
+    async (paths: string[]) => {
+      if (!paths.length) return 0
+      const entries = await window.pdf.resolvePaths(paths, kind)
+      const known = new Set(stateRef.current.order.map((id) => pathKey(stateRef.current.items[id].path)))
+      const fresh = entries.filter((e) => !known.has(pathKey(e.path)))
+      dispatch({ type: 'add', entries: fresh })
+      if (fresh.length) void window.pdf.inspect(fresh.map((e) => ({ id: e.id, path: e.path })), scope)
+      return fresh.length
+    },
+    [kind, scope]
+  )
 
-  const setPassword = useCallback((id: string, password: string) => {
-    const it = stateRef.current.items[id]
-    if (!it) return
-    dispatch({ type: 'patch', id, patch: { password, status: 'pending', message: 'Проверка пароля…' } })
-    void window.pdf.inspect([{ id, path: it.path, password }])
-  }, [])
+  const setPassword = useCallback(
+    (id: string, password: string) => {
+      const it = stateRef.current.items[id]
+      if (!it) return
+      dispatch({ type: 'patch', id, patch: { password, status: 'pending', message: 'Проверка пароля…' } })
+      void window.pdf.inspect([{ id, path: it.path, password }], scope)
+    },
+    [scope]
+  )
 
   const list = useMemo(() => state.order.map((id) => state.items[id]), [state])
 
@@ -173,8 +204,18 @@ export function useFiles(kind: FileKind = 'pdf') {
     order: state.order,
     addPaths,
     setPassword,
-    remove: useCallback((id: string) => dispatch({ type: 'remove', id }), []),
-    clear: useCallback(() => dispatch({ type: 'clear' }), []),
+    scope,
+    remove: useCallback(
+      (id: string) => {
+        dispatch({ type: 'remove', id })
+        void window.pdf.forget(scope, [id])
+      },
+      [scope]
+    ),
+    clear: useCallback(() => {
+      dispatch({ type: 'clear' })
+      void window.pdf.forget(scope)
+    }, [scope]),
     move: useCallback((from: number, to: number) => dispatch({ type: 'move', from, to }), []),
     setOrder: useCallback((order: string[]) => dispatch({ type: 'setOrder', order }), []),
     skip: useCallback(

@@ -5,17 +5,17 @@
 //     (только .docx и родственные форматы, оформление упрощённое).
 
 import { BrowserWindow } from 'electron'
-import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
+import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { existsSync, rmSync } from 'node:fs'
-import { mkdir, open, readdir, rm, writeFile } from 'node:fs/promises'
-import { delimiter, dirname, join } from 'node:path'
+import { copyFile, mkdir, open, readdir, rm, writeFile } from 'node:fs/promises'
+import { delimiter, dirname, extname, join } from 'node:path'
 import { cpus, tmpdir } from 'node:os'
 import { randomBytes } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
 import type { FileInfo, WordEngine } from '../shared/types'
 import { OOXML_EXTENSIONS, extOf } from '../shared/formats'
-import { CancelledError, killProcessTree, run } from './proc'
-import { commit, safeRm, stem, tempSibling } from './fsutil'
+import { CancelledError, killPid, killProcessTree, run } from './proc'
+import { WIN_MAX_PATH, commit, safeRm, stem, tempSibling } from './fsutil'
 
 const isWin = process.platform === 'win32'
 const isMac = process.platform === 'darwin'
@@ -24,12 +24,51 @@ const isMac = process.platform === 'darwin'
 
 let wordCache: Promise<boolean> | null = null
 
-/** Установлен ли Microsoft Word (зарегистрирован COM-объект Word.Application). */
+const REG = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'reg.exe')
+
+/** Значение по умолчанию раздела реестра (или null). */
+async function regDefault(key: string): Promise<string | null> {
+  const r = await run(existsSync(REG) ? REG : 'reg', ['query', key, '/ve']).catch(() => null)
+  if (!r || r.code !== 0) return null
+  const m = /REG_(?:EXPAND_)?SZ[ \t]+(.+)$/m.exec(r.stdout)
+  return m ? m[1].trim() : null
+}
+
+/** Путь к .exe из командной строки COM-сервера: «"C:\…\WINWORD.EXE" /Automation». */
+function exeFromCommand(cmd: string): string | null {
+  const m = /^\s*"([^"]+)"/.exec(cmd) ?? /^\s*(.+?\.exe)\b/i.exec(cmd)
+  if (!m) return null
+  return m[1].replace(/%([^%]+)%/g, (all, name: string) => process.env[name] ?? all)
+}
+
+/**
+ * Установлен ли Microsoft Word. Одного ключа HKCR\Word.Application недостаточно: он остаётся после
+ * удаления Office и встречается у предустановленных заглушек Microsoft 365. Поэтому проверяем, что
+ * зарегистрированный COM-сервер (или App Paths) указывает на существующий WINWORD.EXE.
+ */
 export function hasMsWord(): Promise<boolean> {
   if (!isWin || process.env.PDFSTUDIO_MSWORD === 'none') return Promise.resolve(false)
-  wordCache ??= run('reg', ['query', 'HKCR\\Word.Application\\CLSID'])
-    .then((r) => r.code === 0)
-    .catch(() => false)
+  wordCache ??= (async () => {
+    const clsid = await regDefault('HKCR\\Word.Application\\CLSID')
+    const keys = [
+      ...(clsid
+        ? [
+            `HKCR\\CLSID\\${clsid}\\LocalServer32`,
+            `HKCR\\WOW6432Node\\CLSID\\${clsid}\\LocalServer32`,
+            `HKLM\\SOFTWARE\\Microsoft\\Office\\ClickToRun\\REGISTRY\\MACHINE\\Software\\Classes\\CLSID\\${clsid}\\LocalServer32`
+          ]
+        : []),
+      'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Winword.exe',
+      'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Winword.exe'
+    ]
+    if (!clsid) return false
+    for (const key of keys) {
+      const value = await regDefault(key)
+      const exe = value && exeFromCommand(value)
+      if (exe && /winword\.exe$/i.test(exe) && existsSync(exe)) return true
+    }
+    return false
+  })().catch(() => false)
   return wordCache
 }
 
@@ -99,21 +138,59 @@ export async function inspectDocument(id: string, path: string): Promise<FileInf
 
 // Сценарий PowerShell держит один экземпляр Word на всё задание и принимает команды через stdin.
 // Пути и сообщения передаются в base64 (UTF-8), чтобы кириллица не зависела от кодовой страницы консоли.
+// Протокол: «BOOT <pid,…>» (WINWORD.EXE, запущенные до нас) → «READY <pid>» (наш WINWORD.EXE) →
+// на каждую команду «OK» или «ERR <base64>».
 const WORD_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
 $m = [Type]::Missing
 function Send([string]$s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
 function B64([string]$s) { [Convert]::ToBase64String($utf8.GetBytes($s)) }
+function WordPids { @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) }
+try {
+  Add-Type -Namespace PdfStudio -Name Win32 -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+[DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint pid);
+'@
+} catch {}
+$script:wordPid = 0
+$script:pdfWarningOff = $false
 function Start-Word {
+  $before = WordPids
   $w = New-Object -ComObject Word.Application
   $w.Visible = $false
   $w.DisplayAlerts = 0
   try { $w.AutomationSecurity = 3 } catch {}
+  # COM-сервер WINWORD.EXE запускает DCOM, а не этот процесс: узнаём его PID, чтобы при зависании
+  # завершить именно его. Окно Word (класс OpusApp) находим по уникальному заголовку.
+  $wpid = 0
+  try {
+    $tag = 'pdfstudio-' + [Guid]::NewGuid().ToString('N')
+    $w.Caption = $tag
+    $h = [PdfStudio.Win32]::FindWindow('OpusApp', $tag)
+    if ($h -ne [IntPtr]::Zero) { $p = [uint32]0; [void][PdfStudio.Win32]::GetWindowThreadProcessId($h, [ref]$p); $wpid = [int]$p }
+  } catch {}
+  if ($wpid -eq 0) {
+    $new = @(WordPids | Where-Object { $before -notcontains $_ })
+    if ($new.Count -eq 1) { $wpid = $new[0] }
+  }
+  $script:wordPid = $wpid
   return $w
 }
+function Disable-PdfWarning {
+  # Word 2013+ при открытии PDF спрашивает «Word преобразует PDF в редактируемый документ…»:
+  # DisplayAlerts это окно не подавляет, поэтому отключаем его параметром Word (только этот).
+  if ($script:pdfWarningOff) { return }
+  $script:pdfWarningOff = $true
+  try {
+    $k = 'HKCU:\Software\Microsoft\Office\' + $word.Version + '\Word\Options'
+    if (-not (Test-Path $k)) { New-Item -Path $k | Out-Null }
+    New-ItemProperty -Path $k -Name DisableConvertPdfWarning -Value 1 -PropertyType DWord -Force | Out-Null
+  } catch {}
+}
+Send ('BOOT ' + ((WordPids) -join ','))
 $word = $null
-try { $word = Start-Word; Send 'READY' } catch { Send ('FATAL ' + (B64 $_.Exception.Message)); exit 1 }
+try { $word = Start-Word; Send ('READY ' + $script:wordPid) } catch { Send ('FATAL ' + (B64 $_.Exception.Message)); exit 1 }
 try {
   while ($true) {
     $line = [Console]::In.ReadLine()
@@ -121,11 +198,19 @@ try {
     $doc = $null
     try {
       $job = $utf8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json
-      if ($word -eq $null) { $word = Start-Word }
-      # Открываем только для чтения; заведомо неверный пароль не даёт Word показать окно ввода пароля.
-      $doc = $word.Documents.Open($job.src, $false, $true, $false, 'pdfstudio-no-password', 'pdfstudio-no-password', $false, $m, $m, 0, $m, $false)
-      # 17 = wdExportFormatPDF; закладки из заголовков, теги структуры, растр для отсутствующих шрифтов.
-      $doc.ExportAsFixedFormat($job.dst, 17, $false, 0, 0, 1, 1, 0, $true, $true, 1, $true, $true, $false)
+      if ($word -eq $null) { $word = Start-Word; Send ('PID ' + $script:wordPid) }
+      if ($job.op -eq 'docx') { Disable-PdfWarning }
+      # Все 16 параметров Documents.Open: только для чтения; заведомо неверный пароль не даёт Word показать
+      # окно ввода пароля; Visible = false; OpenAndRepair = false; NoEncodingDialog = true — без окна
+      # выбора кодировки для .txt/.rtf/.doc.
+      $doc = $word.Documents.Open($job.src, $false, $true, $false, 'pdfstudio-no-password', 'pdfstudio-no-password', $false, $m, $m, 0, $m, $false, $false, $m, $true, $m)
+      if ($job.op -eq 'docx') {
+        # 16 = wdFormatDocumentDefault (.docx)
+        $doc.SaveAs2($job.dst, 16)
+      } else {
+        # 17 = wdExportFormatPDF; закладки из заголовков, теги структуры, растр для отсутствующих шрифтов.
+        $doc.ExportAsFixedFormat($job.dst, 17, $false, 0, 0, 1, 1, 0, $true, $true, 1, $true, $true, $false)
+      }
       Send 'OK'
     } catch {
       Send ('ERR ' + (B64 $_.Exception.Message))
@@ -154,10 +239,28 @@ function wordMessage(raw: string): string {
   return msg ? `Microsoft Word: ${msg}` : 'Microsoft Word не смог открыть документ'
 }
 
+/** Сколько ждать запуска Word (первый запуск Office бывает долгим). */
+const WORD_START_TIMEOUT_MS = 120_000
+/** Сколько ждать один документ: дольше — почти наверняка Word показал невидимое модальное окно. */
+const WORD_DOC_TIMEOUT_MS: Record<WordOp, number> = { pdf: 5 * 60_000, docx: 10 * 60_000 }
+const WORD_QUIT_TIMEOUT_MS = 30_000
+
+/** Операция Word: документ → PDF или PDF → .docx. */
+export type WordOp = 'pdf' | 'docx'
+
+/** Открытые сеансы — чтобы при выходе из приложения не оставить WINWORD.EXE. */
+const liveSessions = new Set<WordSession>()
+
+/** Синхронно завершает Word всех открытых сеансов (вызывается при выходе из приложения). */
+export function killWordSessions(): void {
+  for (const s of liveSessions) s.killNow(true)
+}
+
 /**
  * Сеанс Microsoft Word на одно задание. Документы конвертируются строго по одному.
- * Прервать Word посреди документа нельзя без риска оставить «висящий» WINWORD.EXE,
- * поэтому при отмене текущий документ дописывается, после чего Word закрывается штатно.
+ * При отмене или зависании (Word показал невидимое модальное окно: активация Office, безопасный режим,
+ * недоступный сетевой шаблон) завершаются и PowerShell, и именно наш экземпляр WINWORD.EXE —
+ * его запускает DCOM, поэтому taskkill /T по дереву PowerShell его не находит.
  */
 export class WordSession {
   private child: ChildProcessWithoutNullStreams | null = null
@@ -165,10 +268,15 @@ export class WordSession {
   private waiters: ((line: string) => void)[] = []
   private buf = ''
   private exited = false
+  private wordPid = 0
+  /** WINWORD.EXE, работавшие до запуска сеанса (их не трогаем). */
+  private preexisting: number[] | null = null
   private scriptPath = join(tmpdir(), `pdfstudio-word-${randomBytes(6).toString('hex')}.ps1`)
 
   private start(): Promise<void> {
-    this.ready ??= (async () => {
+    if (this.exited) this.reset()
+    if (this.ready) return this.ready
+    const ready = (async () => {
       // BOM нужен Windows PowerShell 5.1, иначе файл читается в кодировке ANSI.
       await writeFile(this.scriptPath, '\ufeff' + WORD_SCRIPT, 'utf8')
       const ps = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
@@ -178,69 +286,165 @@ export class WordSession {
         { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
       )
       this.child = child
+      this.exited = false
+      liveSessions.add(this)
       child.stdout.setEncoding('utf8')
       child.stdout.on('data', (d: string) => {
+        if (this.child !== child) return
         this.buf += d
         let i: number
         while ((i = this.buf.search(/\r?\n/)) >= 0) {
           const line = this.buf.slice(0, i).trim()
           this.buf = this.buf.slice(this.buf[i] === '\r' ? i + 2 : i + 1)
-          if (line) this.waiters.shift()?.(line)
+          if (!line) continue
+          // служебные строки: PID нового экземпляра Word (после его аварийного перезапуска)
+          if (line.startsWith('PID ')) {
+            this.wordPid = Number(line.slice(4)) || 0
+            continue
+          }
+          this.waiters.shift()?.(line)
         }
       })
       child.stderr.on('data', () => undefined)
       child.stdin.on('error', () => undefined)
       const onGone = (): void => {
+        if (this.child !== child) return
         this.exited = true
+        liveSessions.delete(this)
         for (const w of this.waiters.splice(0)) w('EXIT')
       }
       child.on('error', onGone)
       child.on('close', onGone)
-      const first = await this.next(120_000)
-      if (first !== 'READY') {
-        const reason = first.startsWith('FATAL ') ? fromB64(first.slice(6)) : 'не удалось запустить'
-        throw new Error(`Microsoft Word недоступен: ${reason.trim()}`)
+
+      const boot = await this.next(30_000)
+      if (boot.startsWith('BOOT')) {
+        this.preexisting = boot.slice(4).split(',').map(Number).filter(Boolean)
       }
+      const first = boot.startsWith('BOOT') ? await this.next(WORD_START_TIMEOUT_MS) : boot
+      if (first.startsWith('READY')) {
+        this.wordPid = Number(first.slice(5).trim()) || 0
+        return
+      }
+      if (first === 'TIMEOUT' || boot === 'TIMEOUT') {
+        // Word завис при запуске (окно активации, безопасного режима…) — его PID ещё не известен.
+        await this.kill()
+        throw new Error('Microsoft Word не запустился за 2 минуты — возможно, он ждёт ответа в окне активации Office или восстановления документов. Откройте Word вручную, закройте окна и повторите.')
+      }
+      const reason = first.startsWith('FATAL ') ? fromB64(first.slice(6)) : 'не удалось запустить'
+      await this.kill()
+      throw new Error(`Microsoft Word недоступен: ${reason.trim()}`)
     })()
-    return this.ready
+    this.ready = ready
+    // Неудачный запуск не кэшируем: следующий документ попробует запустить Word заново.
+    ready.catch(() => {
+      if (this.ready === ready) this.reset()
+    })
+    return ready
   }
 
-  private next(timeoutMs?: number): Promise<string> {
+  /** Ждёт следующую строку ответа: 'TIMEOUT' по таймауту, 'ABORT' при отмене, 'EXIT' если процесс завершился. */
+  private next(timeoutMs?: number, signal?: AbortSignal): Promise<string> {
     if (this.exited) return Promise.resolve('EXIT')
+    if (signal?.aborted) return Promise.resolve('ABORT')
     return new Promise((resolve) => {
       let timer: NodeJS.Timeout | undefined
       const done = (line: string): void => {
         if (timer) clearTimeout(timer)
+        signal?.removeEventListener('abort', onAbort)
+        this.waiters = this.waiters.filter((w) => w !== done)
         resolve(line)
       }
+      const onAbort = (): void => done('ABORT')
       this.waiters.push(done)
-      if (timeoutMs) {
-        timer = setTimeout(() => {
-          this.waiters = this.waiters.filter((w) => w !== done)
-          resolve('TIMEOUT')
-        }, timeoutMs)
-      }
+      signal?.addEventListener('abort', onAbort, { once: true })
+      if (timeoutMs) timer = setTimeout(() => done('TIMEOUT'), timeoutMs)
     })
   }
 
-  async convert(src: string, dst: string, signal?: AbortSignal): Promise<void> {
+  async convert(src: string, dst: string, signal?: AbortSignal, op: WordOp = 'pdf'): Promise<void> {
     if (signal?.aborted) throw new CancelledError()
     await this.start()
-    // Word сам добавляет «.pdf», если у имени другое расширение, — даём временному файлу нужное.
-    const tmp = tempSibling(dst) + '.pdf'
+    if (signal?.aborted) throw new CancelledError()
+    // Word сам добавляет расширение, если у имени другое, — даём временному файлу нужное.
+    const tmp = tempSibling(dst) + (op === 'docx' ? '.docx' : '.pdf')
     try {
-      const payload = Buffer.from(JSON.stringify({ src, dst: tmp }), 'utf8').toString('base64')
-      const reply = this.next()
+      const payload = Buffer.from(JSON.stringify({ op, src, dst: tmp }), 'utf8').toString('base64')
+      const reply = this.next(WORD_DOC_TIMEOUT_MS[op], signal)
       this.child!.stdin.write(payload + '\n')
       const line = await reply
+      if (line === 'ABORT') {
+        // Документ ещё в работе: завершаем Word, иначе отмена ждала бы его до конца (или вечно).
+        await this.kill()
+        throw new CancelledError()
+      }
+      if (line === 'TIMEOUT') {
+        await this.kill()
+        throw new Error(
+          `Microsoft Word не ответил за ${WORD_DOC_TIMEOUT_MS[op] / 60_000} мин — вероятно, он ждёт ответа в скрытом окне ` +
+            '(активация Office, недоступный сетевой шаблон, восстановление документа). Word перезапущен для следующих файлов.'
+        )
+      }
       if (line === 'EXIT') throw new Error('Microsoft Word неожиданно завершил работу')
       if (signal?.aborted) throw new CancelledError()
       if (line.startsWith('ERR ')) throw new Error(wordMessage(fromB64(line.slice(4))))
-      if (line !== 'OK' || !existsSync(tmp)) throw new Error('Microsoft Word не создал PDF')
+      if (line !== 'OK' || !existsSync(tmp)) throw new Error(`Microsoft Word не создал ${op === 'docx' ? 'документ' : 'PDF'}`)
       await commit(tmp, dst)
     } finally {
-      await rm(tmp, { force: true }).catch(() => undefined)
+      await rm(tmp, { force: true, maxRetries: 5, retryDelay: 200 }).catch(() => undefined)
     }
+  }
+
+  /** Немедленно завершает PowerShell и наш WINWORD.EXE. sync — при выходе из приложения. */
+  killNow(sync = false): void {
+    const child = this.child
+    const pids = [this.wordPid, child?.pid].filter((p): p is number => !!p)
+    if (sync && isWin) {
+      for (const pid of pids) {
+        try {
+          spawnSync(join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'taskkill.exe'), ['/PID', String(pid), '/T', '/F'], {
+            windowsHide: true,
+            stdio: 'ignore',
+            timeout: 5000
+          })
+        } catch {
+          /* уже завершён */
+        }
+      }
+    } else {
+      killPid(this.wordPid)
+      if (child) killProcessTree(child.pid, () => child.kill())
+    }
+    this.exited = true
+    liveSessions.delete(this)
+  }
+
+  /** Завершает сеанс принудительно; если PID Word не известен — ищет WINWORD.EXE, появившиеся после запуска. */
+  private async kill(): Promise<void> {
+    const child = this.child
+    const knownPid = this.wordPid
+    const pre = this.preexisting
+    this.killNow()
+    if (child && child.exitCode === null) {
+      await new Promise<void>((r) => {
+        const t = setTimeout(r, 5000)
+        child.once('close', () => {
+          clearTimeout(t)
+          r()
+        })
+      })
+    }
+    if (!knownPid && pre && isWin) await killStrayWord(pre)
+    this.reset()
+  }
+
+  private reset(): void {
+    this.child = null
+    this.ready = null
+    for (const w of this.waiters.splice(0)) w('EXIT')
+    this.buf = ''
+    this.exited = false
+    this.wordPid = 0
+    this.preexisting = null
   }
 
   /** Закрывает Word; если он не ответил за отведённое время — завершает процесс принудительно. */
@@ -253,11 +457,25 @@ export class WordSession {
       } catch {
         /* stdin уже закрыт */
       }
-      const timeout = new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), 30_000))
-      if ((await Promise.race([gone, timeout])) === 'timeout') killProcessTree(child.pid)
+      const timeout = new Promise<'timeout'>((r) => setTimeout(() => r('timeout'), WORD_QUIT_TIMEOUT_MS))
+      if ((await Promise.race([gone, timeout])) === 'timeout') await this.kill()
     }
+    liveSessions.delete(this)
     await rm(this.scriptPath, { force: true }).catch(() => undefined)
   }
+}
+
+/** Завершает WINWORD.EXE, запущенные через COM (/Automation) после старта сеанса. */
+async function killStrayWord(preexisting: number[]): Promise<void> {
+  const ps = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+  const script =
+    `$pre = @(${preexisting.join(',') || '0'}); ` +
+    `Get-CimInstance Win32_Process -Filter "Name='WINWORD.EXE'" | ` +
+    `Where-Object { $_.CommandLine -match 'Automation|Embedding' -and $pre -notcontains [int]$_.ProcessId } | ` +
+    `ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }`
+  await run(existsSync(ps) ? ps : 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script], {
+    signal: AbortSignal.timeout(20_000)
+  }).catch(() => undefined)
 }
 
 // ───────────────────────── LibreOffice ─────────────────────────
@@ -291,14 +509,38 @@ export function cleanupLibreOfficeProfiles(): void {
 
 const LO_TIMEOUT_MS = 10 * 60_000
 
-export async function convertWithLibreOffice(soffice: string, src: string, dst: string, signal?: AbortSignal): Promise<void> {
+/** Во что конвертирует LibreOffice: документ → PDF или PDF → .docx (импорт PDF в Writer). */
+export type LibreOfficeTarget = 'pdf' | 'docx'
+
+const LO_ARGS: Record<LibreOfficeTarget, string[]> = {
+  pdf: ['--convert-to', 'pdf'],
+  docx: ['--infilter=writer_pdf_import', '--convert-to', 'docx:MS Word 2007 XML']
+}
+
+export async function convertWithLibreOffice(
+  soffice: string,
+  src: string,
+  dst: string,
+  signal?: AbortSignal,
+  to: LibreOfficeTarget = 'pdf'
+): Promise<void> {
   if (signal?.aborted) throw new CancelledError()
   const profile = takeProfile()
   // Отдельная папка вывода рядом с целевым файлом: soffice называет результат по имени исходника.
   const outDir = tempSibling(dst) + 'd'
+  let inputDir: string | null = null
   let reusable = false
   try {
     await mkdir(outDir, { recursive: true })
+    // soffice сохраняет результат под полным именем исходника — в Windows путь «папка\длинное имя.pdf»
+    // может превысить MAX_PATH. Тогда конвертируем копию с коротким именем.
+    let input = src
+    if (isWin && (outDir.length + 1 + stem(src).length + 1 + to.length > WIN_MAX_PATH || src.length > WIN_MAX_PATH)) {
+      inputDir = join(tmpdir(), `pdfstudio-lo-${randomBytes(4).toString('hex')}`)
+      await mkdir(inputDir, { recursive: true })
+      input = join(inputDir, `in${extname(src)}`)
+      await copyFile(src, input)
+    }
     const timeout = AbortSignal.timeout(LO_TIMEOUT_MS)
     const combined = signal ? AbortSignal.any([signal, timeout]) : timeout
     let res
@@ -313,11 +555,10 @@ export async function convertWithLibreOffice(soffice: string, src: string, dst: 
           '--norestore',
           '--nolockcheck',
           `-env:UserInstallation=${pathToFileURL(profile).href}`,
-          '--convert-to',
-          'pdf',
+          ...LO_ARGS[to],
           '--outdir',
           outDir,
-          src
+          input
         ],
         { signal: combined, killTree: true }
       )
@@ -326,17 +567,21 @@ export async function convertWithLibreOffice(soffice: string, src: string, dst: 
       throw e
     }
     const names = await readdir(outDir).catch(() => [] as string[])
-    const pdf = names.find((n) => n === `${stem(src)}.pdf`) ?? names.find((n) => n.toLowerCase().endsWith('.pdf'))
-    if (!pdf) {
-      const out = `${res.stdout}\n${res.stderr}`
-      if (/could not be loaded|password/i.test(out)) throw new Error('LibreOffice не смог открыть документ: файл повреждён или защищён паролем')
-      const detail = out.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop()
-      throw new Error(`LibreOffice не создал PDF${detail ? `: ${detail}` : ''}`)
+    const out = names.find((n) => n === `${stem(input)}.${to}`) ?? names.find((n) => n.toLowerCase().endsWith(`.${to}`))
+    if (!out) {
+      const log = `${res.stdout}\n${res.stderr}`
+      if (/could not be loaded|password/i.test(log)) throw new Error('LibreOffice не смог открыть документ: файл повреждён или защищён паролем')
+      if (to === 'docx' && /no export filter|source file could not be loaded/i.test(log)) {
+        throw new Error('LibreOffice не смог импортировать PDF — установите компонент Draw (libreoffice-draw)')
+      }
+      const detail = log.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).pop()
+      throw new Error(`LibreOffice не создал ${to === 'docx' ? 'документ' : 'PDF'}${detail ? `: ${detail}` : ''}`)
     }
-    await commit(join(outDir, pdf), dst)
+    await commit(join(outDir, out), dst)
     reusable = true
   } finally {
     await safeRm(outDir)
+    if (inputDir) await safeRm(inputDir)
     // Профиль процесса, прерванного на середине, может быть повреждён — больше его не используем.
     if (reusable) freeProfiles.push(profile)
     else {
@@ -350,7 +595,7 @@ export async function convertWithLibreOffice(soffice: string, src: string, dst: 
 
 const BUILTIN_TIMEOUT_MS = 3 * 60_000
 
-function abortable<T>(p: Promise<T>, signal: AbortSignal | undefined, timeoutMs: number, onTimeout: string): Promise<T> {
+export function abortable<T>(p: Promise<T>, signal: AbortSignal | undefined, timeoutMs: number, onTimeout: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = setTimeout(() => reject(new Error(onTimeout)), timeoutMs)
     const onAbort = (): void => reject(new CancelledError())

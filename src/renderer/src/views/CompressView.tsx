@@ -53,8 +53,8 @@ export function CompressView({ onBack, tools }: { onBack: () => void; tools: Too
       sampled.current.add(it.id)
       batch.push({ id: it.id, path: it.path, password: it.password, pages: it.info.pages })
     }
-    if (batch.length) void window.pdf.sample(batch)
-  }, [files.list, files.items, tools])
+    if (batch.length) void window.pdf.sample(batch, files.scope)
+  }, [files.list, files.items, files.scope, tools])
 
   const correction = useMemo(() => {
     const acc: Record<CompressPreset, number[]> = { light: [], medium: [], ultra: [] }
