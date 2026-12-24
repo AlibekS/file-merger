@@ -205,7 +205,8 @@ test('удалённый после анализа файл: причина и �
   // файл исчезает до того, как предпросмотр его откроет
   await page.evaluate(() => localStorage.setItem('pdfstudio.preview.open', 'false'))
   await open('Объединить PDF', [file('text.pdf', 'stays.pdf'), p])
-  await page.waitForFunction(() => !document.querySelector('.row .spinner'))
+  // число страниц в строке — анализ этого файла закончен
+  await page.waitForSelector('.row:has-text("vanished.pdf"):has-text("2 страницы")')
   rmSync(p)
   await page.click('.preview-toggle')
   await page.click('.row:has-text("vanished.pdf")')
