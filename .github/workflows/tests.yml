@@ -12,7 +12,8 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # 24.04: пакет qpdf из Ubuntu 26.04 не принимает аргументы из файла (официальные сборки — принимают)
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -26,8 +27,16 @@ jobs:
       - name: Install engines and fixtures tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qpdf ghostscript libreoffice-writer libreoffice-draw xvfb fonts-dejavu fonts-liberation poppler-utils
+          sudo apt-get install -y -qq --no-install-recommends ghostscript libreoffice-writer libreoffice-draw xvfb fonts-dejavu fonts-liberation poppler-utils
           pip install --quiet reportlab pillow python-docx
+      # та же версия qpdf, что входит в установщик для Windows
+      - name: Install qpdf
+        run: |
+          v=$(sed -n "s/^const QPDF_VERSION = '\(.*\)'/\1/p" scripts/fetch-win-engines.mjs)
+          curl -sSfL "https://github.com/qpdf/qpdf/releases/download/v$v/qpdf-$v-bin-linux-x86_64.zip" -o "$RUNNER_TEMP/qpdf.zip"
+          unzip -q "$RUNNER_TEMP/qpdf.zip" -d "$RUNNER_TEMP/qpdf"
+          echo "$RUNNER_TEMP/qpdf/bin" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/qpdf/bin/qpdf" --version
       - run: npm ci
       - run: npm install --no-save --no-audit --no-fund playwright@1
         env:
