@@ -1,0 +1,23 @@
+name: Windows Word bridge
+
+on:
+  push:
+    branches: ['claude/**']
+    paths: ['src/main/**', 'tests/win/**', '.github/workflows/windows-word.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  word:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install fake Word
+        shell: powershell
+        run: ./tests/win/install-fake-word.ps1
+      - name: Probe
+        shell: powershell
+        run: ./tests/win/probe.ps1
