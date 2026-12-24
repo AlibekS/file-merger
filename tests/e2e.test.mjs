@@ -595,7 +595,8 @@ test('миниатюры: документ на 5000 страниц — в DOM �
   await page.click('text=Выбрать PDF файлы')
   await page.waitForSelector('.thumb img', { timeout: 30_000 })
   await page.$eval('.thumbs', (el) => (el.scrollTop = el.scrollHeight / 2))
-  await page.waitForFunction(() => document.querySelectorAll('.thumb img').length > 5, null, { timeout: 30_000 })
+  // после прокрутки: видны и нарисованы страницы середины документа
+  await page.waitForFunction(() => Number(document.querySelector('.thumb').textContent) > 2000 && document.querySelectorAll('.thumb img').length > 5, null, { timeout: 30_000 })
   const { nodes, first } = await page.$$eval('.thumb', (els) => ({ nodes: els.length, first: Number(els[0].textContent) }))
   assert.ok(nodes > 0 && nodes < 120, `узлов в DOM: ${nodes}`)
   assert.ok(first > 2000, `видна середина документа: ${first}`)
