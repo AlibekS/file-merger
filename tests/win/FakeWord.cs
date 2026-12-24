@@ -3,7 +3,9 @@
 // библиотеку типов Word — необязательные параметры VARIANT*, до 17 аргументов.
 // Вместо конвертации пишет журнал полученных аргументов и копирует готовый образец результата.
 //
-// Поведение задаётся именем файла: «*fail*» — Open возвращает ошибку.
+// Как и предполагается для настоящего Word, Open не принимает пустые значения (VT_EMPTY) на месте
+// неуказанных параметров и отвечает E_POINTER. Имя файла с «fail» — Open всегда возвращает ошибку,
+// с «locked» — сообщение о неверном пароле.
 
 using System;
 using System.IO;
@@ -116,8 +118,12 @@ namespace FakeWord
             Log.Write("Open", p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16);
             string file = p1 as string;
             if (file == null || !File.Exists(file)) throw new COMException("Файл не найден: " + Log.Show(p1), unchecked((int)0x800A1436));
+            foreach (object p in new object[] { p2, p3, p4, p5, p6, p7, p8, p9, p10, p11, p12, p13, p14, p15, p16 })
+                if (p == null) throw new COMException("", unchecked((int)0x80004003));
+            if (Path.GetFileName(file).Contains("locked")) throw new COMException("Неверный пароль.", unchecked((int)0x800A1520));
             // E_POINTER — .NET превращает его в «Ссылка на объект не указывает на экземпляр объекта».
             if (Path.GetFileName(file).Contains("fail")) throw new COMException("", unchecked((int)0x80004003));
+            if (Path.GetFileName(file).Contains("broken")) throw new COMException("Файл поврежден.", unchecked((int)0x800A1759));
             return new WordDocument(file);
         }
     }

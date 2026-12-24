@@ -18,6 +18,7 @@ const api: PdfApi = {
   sample: (files, scope) => ipcRenderer.invoke('files:sample', files, scope),
   forget: (scope, ids) => ipcRenderer.invoke('files:forget', scope, ids),
   onRatios: (cb) => subscribe('files:ratios', cb),
+  preview: (path) => ipcRenderer.invoke('files:preview', path),
   startJob: (job) => ipcRenderer.invoke('job:start', job),
   cancelJob: (id) => ipcRenderer.invoke('job:cancel', id),
   onFileProgress: (cb) => subscribe('job:file', cb),

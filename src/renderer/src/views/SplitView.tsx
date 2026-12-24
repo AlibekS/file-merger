@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { SplitIcon } from '../icons'
 import { useFiles, isRunnable, type Item } from '../useFiles'
 import { useJob } from '../useJob'
@@ -18,6 +18,7 @@ import {
   plural,
   useWindowDrop
 } from '../components/common'
+import { PreviewPane, PreviewToggle, isPreviewable, toPreviewDoc, useActiveItem, usePreviewOpen } from '../components/Preview'
 import { formatBytes } from '../../../shared/estimate'
 import { parseRanges, pagesToRanges, rangeLabel } from '../../../shared/ranges'
 import type { OutputTarget, SplitMode } from '../../../shared/types'
@@ -29,6 +30,8 @@ const MODES: { id: SplitMode; title: string; desc: string }[] = [
   { id: 'visual', title: 'Визуальный выбор', desc: 'Отметьте нужные страницы на миниатюрах' }
 ]
 
+const NOTHING = new Set<number>()
+
 export function SplitView({ onBack }: { onBack: () => void }) {
   const files = useFiles()
   const job = useJob(files)
@@ -36,21 +39,14 @@ export function SplitView({ onBack }: { onBack: () => void }) {
   const [ranges, setRanges] = useState('')
   const [combine, setCombine] = usePersistent<boolean>('split.combine', false)
   const [output, setOutput] = usePersistent<OutputTarget>('split.output', { mode: 'source' })
-  const [activeId, setActiveId] = useState<string | null>(null)
+  const { active, activeId, setActiveId } = useActiveItem(files)
+  const [previewOpen, setPreviewOpen] = usePreviewOpen()
   const [selection, setSelection] = useState<Record<string, Set<number>>>({})
 
   const add = useCallback((paths: string[]) => void files.addPaths(paths), [files.addPaths])
   const dragging = useWindowDrop(add, !job.running)
   const pick = async () => add(await window.pdf.pickFiles())
 
-  // Активный файл для визуального режима — первый открываемый (в том числе уже обработанный).
-  useEffect(() => {
-    if (activeId && files.items[activeId]) return
-    const first = files.list.find(isRunnable)
-    setActiveId(first?.id ?? null)
-  }, [files.list, files.items, activeId])
-
-  const active = activeId ? files.items[activeId] : undefined
   const runnable = files.list.filter(isRunnable)
   // reduce, а не Math.max(...массив): десятки тысяч аргументов переполняют стек.
   const maxPages = runnable.reduce((m, f) => Math.max(m, f.info?.pages ?? 0), 0)
@@ -58,6 +54,12 @@ export function SplitView({ onBack }: { onBack: () => void }) {
   const parsed = useMemo(() => (mode === 'ranges' ? parseRanges(ranges) : null), [mode, ranges])
   // Только у файлов, которые пойдут в задание: отметки у пропущенного файла задание не запускают.
   const selectedTotal = runnable.reduce((s, f) => s + (selection[f.id]?.size ?? 0), 0)
+
+  // Страницы, попавшие в диапазоны, выделяются на миниатюрах прямо при вводе.
+  const inRanges = useMemo(() => {
+    const list = parsed && !parsed.error ? parsed.ranges : null
+    return list ? (n: number) => list.some((r) => n >= r.from && n <= r.to) : undefined
+  }, [parsed])
 
   let blocker: string | null = null
   if (files.list.some((f) => f.status === 'pending')) blocker = 'Идёт анализ файлов…'
@@ -133,34 +135,33 @@ export function SplitView({ onBack }: { onBack: () => void }) {
       <section className="files-panel surface">
         {files.list.length === 0 ? (
           <EmptyState icon={<SplitIcon />} onPick={pick} />
-        ) : mode === 'visual' ? (
+        ) : (
           <>
-            <FilesToolbar files={files} onAdd={pick} disabled={job.running} />
-            <div className="split-body">
+            <FilesToolbar
+              files={files}
+              onAdd={pick}
+              disabled={job.running}
+              extra={mode === 'visual' ? undefined : <PreviewToggle open={previewOpen} onChange={setPreviewOpen} />}
+            />
+            <div className={mode === 'visual' || previewOpen ? 'split-body' : 'list-body'}>
               <FileList
                 items={files.list}
                 renderRow={renderRow}
-                activeId={activeId}
-                onActivate={(id) => files.items[id]?.status !== 'locked' && setActiveId(id)}
+                activeId={mode === 'visual' || previewOpen ? activeId : null}
+                onActivate={setActiveId}
               />
-              {active && active.status !== 'pending' && !active.info?.error && active.status !== 'locked' ? (
-                <Thumbs
-                  key={active.id}
-                  item={active}
-                  selected={selection[active.id] ?? new Set()}
-                  onChange={(s) => setSelection((prev) => ({ ...prev, [active.id]: s }))}
-                />
-              ) : (
-                <div className="empty">
-                  <p>{active?.status === 'pending' ? 'Анализ файла…' : 'Выберите файл в списке, чтобы увидеть его страницы'}</p>
+              {mode === 'visual' && active && isPreviewable(active) ? (
+                <div className="thumbs-wrap" key={active.id}>
+                  <Thumbs
+                    docs={[toPreviewDoc(active)]}
+                    selected={selection[active.id] ?? NOTHING}
+                    onChange={(s) => setSelection((prev) => ({ ...prev, [active.id]: s }))}
+                  />
                 </div>
+              ) : (
+                (mode === 'visual' || previewOpen) && <PreviewPane item={active} marked={inRanges} />
               )}
             </div>
-          </>
-        ) : (
-          <>
-            <FilesToolbar files={files} onAdd={pick} disabled={job.running} />
-            <FileList items={files.list} renderRow={renderRow} />
           </>
         )}
       </section>
