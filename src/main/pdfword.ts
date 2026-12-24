@@ -5,6 +5,7 @@
 //     страницы-сканы — картинкой; разделы Word с размерами листов из PDF.
 
 import { BrowserWindow } from 'electron'
+import { stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { CancelledError } from './proc'
 import { PasswordError, decryptPdf, isEncrypted } from './engine'
@@ -33,13 +34,16 @@ export interface PdfToWordOptions {
 /** Встроенный движок: модель страниц из pdf.js → .docx. */
 export async function convertPdfBuiltin(
   src: string,
-  size: number,
   dst: string,
   fileUrl: string,
   opts: PdfToWordOptions = {}
 ): Promise<void> {
   const { signal, onFraction } = opts
   if (signal?.aborted) throw new CancelledError()
+  // Размер — на сейчас: файл могли пересохранить после добавления в список.
+  const { size } = await stat(src).catch(() => {
+    throw new Error('Файл не найден — возможно, он удалён или перемещён')
+  })
   const win = new BrowserWindow({
     show: false,
     width: 1200,
@@ -96,12 +100,12 @@ export async function convertPdfBuiltin(
  */
 export async function convertPdfToWord(
   engine: WordEngine,
-  file: { path: string; size: number; password?: string },
+  file: { path: string; password?: string },
   dst: string,
   ctx: { session: WordSession | null; soffice: string | null; fileUrl: string },
   opts: PdfToWordOptions = {}
 ): Promise<void> {
-  if (engine === 'builtin') return convertPdfBuiltin(file.path, file.size, dst, ctx.fileUrl, opts)
+  if (engine === 'builtin') return convertPdfBuiltin(file.path, dst, ctx.fileUrl, opts)
   let src = file.path
   const encrypted = !!file.password || (await isEncrypted(file.path, opts.signal))
   const decrypted = encrypted ? tempSibling(dst) + '.pdf' : null

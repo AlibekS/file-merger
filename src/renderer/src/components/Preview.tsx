@@ -1,6 +1,6 @@
 // Предпросмотр под списком файлов: страницы выбранного файла (или всех файлов подряд при объединении).
 
-import { useEffect, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { Icon } from '../icons'
 import { usePersistent } from '../persist'
 import type { PreviewDoc } from '../pdf-docs'
@@ -37,33 +37,41 @@ export function PreviewToggle({ open, onChange }: { open: boolean; onChange: (v:
   )
 }
 
-/** Файл, выбранный в списке; пока не выбран или удалён — первый, который можно показать. */
+/** Файл, выбранный в списке; пока не выбран или удалён — первый, который можно показать, а если таких нет — первый. */
 export function useActiveItem(files: FilesApi): { active: Item | undefined; activeId: string | null; setActiveId: (id: string) => void } {
   const [chosen, setActiveId] = useState<string | null>(null)
-  const active = (chosen && files.items[chosen]) || files.list.find(isPreviewable)
+  const active = (chosen && files.items[chosen]) || (files.list.find(isPreviewable) ?? files.list[0])
   return { active, activeId: active?.id ?? null, setActiveId }
 }
 
-type Prepared = { path: string; state: 'loading' } | { path: string; state: 'error'; message: string } | { path: string; state: 'ready'; source: PreviewSource }
+type Prepared =
+  | { path: string; state: 'loading' }
+  | { path: string; state: 'busy' }
+  | { path: string; state: 'error'; message: string } | { path: string; state: 'ready'; source: PreviewSource }
 
 /** Документ Word и результат задания готовит main-процесс (Word → временный PDF). */
-function usePrepared(path: string | null): Prepared | null {
+function usePrepared(path: string | null, running: boolean): Prepared | null {
   const [res, setRes] = useState<Prepared | null>(null)
+  // Word занят заданием — подготовка повторится, когда оно закончится.
+  const waiting = res?.state === 'busy' && res.path === path && running
   useEffect(() => {
-    if (!path) return
+    if (!path || waiting) return
     let stale = false
     setRes({ path, state: 'loading' })
     window.pdf.preview(path).then(
       (r) => {
         if (stale || 'cancelled' in r) return
+        if ('busy' in r) return setRes({ path, state: 'busy' })
         setRes('error' in r ? { path, state: 'error', message: r.error } : { path, state: 'ready', source: r })
       },
       (e: Error) => !stale && setRes({ path, state: 'error', message: e.message })
     )
     return () => {
       stale = true
+      // панель закрыта или выбран другой файл — не конвертируем впустую (готовое main-процесс не трогает)
+      void window.pdf.cancelPreview()
     }
-  }, [path])
+  }, [path, waiting])
   if (!path) return null
   return res?.path === path ? res : { path, state: 'loading' }
 }
@@ -71,19 +79,29 @@ function usePrepared(path: string | null): Prepared | null {
 export function PreviewPane({
   item,
   marked,
-  resultLabel
+  resultLabel,
+  running = false
 }: {
   item: Item | undefined
   marked?: (n: number) => boolean
   /** Подпись переключателя на результат обработки (сжатый файл, готовый PDF или DOCX). Без неё показывается только исходник. */
   resultLabel?: string
+  /** Идёт задание: результат, которому нужна конвертация, сам не открывается, чтобы не мешать обработке. */
+  running?: boolean
 }) {
   const [view, setView] = useState<'source' | 'result' | null>(null)
   const result = resultLabel && item && (item.status === 'done' || item.status === 'optimal') ? item.outputPath : undefined
+  // Выбор вкладки действует для этого файла и этого результата: новый файл и новый запуск — с начала.
+  const viewKey = `${item?.id ?? ''}\u0000${result ?? ''}`
+  const [viewFor, setViewFor] = useState(viewKey)
+  if (viewFor !== viewKey) {
+    setViewFor(viewKey)
+    setView(null)
+  }
   // Готовый результат показываем сразу: его и хотят проверить после обработки.
-  const showResult = !!result && view !== 'source'
+  const showResult = !!result && (view ? view === 'result' : !(running && isWordFile(result)))
   const usable = !!item && isPreviewable(item)
-  const prepared = usePrepared(!usable ? null : showResult ? result! : isWordFile(item!.name) ? item!.path : null)
+  const prepared = usePrepared(!usable ? null : showResult ? result! : isWordFile(item!.name) ? item!.path : null, running)
 
   let body: ReactNode
   let doc: PreviewDoc | null = null
@@ -108,6 +126,12 @@ export function PreviewPane({
       <div className="empty">
         <span className="spinner" />
         <p>Готовим предпросмотр…</p>
+      </div>
+    )
+  } else if (prepared.state === 'busy') {
+    body = (
+      <div className="empty">
+        <p>Word занят обработкой — предпросмотр появится, когда она закончится</p>
       </div>
     )
   } else if (prepared.state === 'error') {
@@ -146,9 +170,17 @@ export function PreviewPane({
 
 /** Предпросмотр объединения: страницы всех файлов в том порядке, в котором они попадут в итоговый PDF. */
 export function MergePreview({ items, activeId }: { items: Item[]; activeId: string | null }) {
-  const shown = items.filter(isPreviewable)
-  const total = shown.reduce((s, f) => s + (f.info?.pages ?? 0), 0)
-  const hidden = items.length - shown.length
+  // Номер — как в списке файлов: пропущенные, запароленные и повреждённые файлы нумерацию не сдвигают.
+  const { docs, total, hidden } = useMemo(() => {
+    const docs: PreviewDoc[] = []
+    let hidden = 0
+    items.forEach((f, i) => {
+      if (f.status === 'skipped') return
+      if (isPreviewable(f)) docs.push({ ...toPreviewDoc(f), no: i + 1 })
+      else hidden++
+    })
+    return { docs, total: docs.reduce((s, d) => s + (d.pages ?? 0), 0), hidden }
+  }, [items])
   return (
     <div className="thumbs-wrap">
       <div className="thumbs-tools">
@@ -158,8 +190,8 @@ export function MergePreview({ items, activeId }: { items: Item[]; activeId: str
           {hidden > 0 && ` · без ${hidden} ${plural(hidden, 'файла', 'файлов', 'файлов')}`}
         </span>
       </div>
-      {shown.length ? (
-        <Thumbs docs={shown.map(toPreviewDoc)} activeId={activeId} />
+      {docs.length ? (
+        <Thumbs docs={docs} grouped activeId={activeId} />
       ) : (
         <div className="empty">
           <p>{items.some((f) => f.status === 'pending') ? 'Анализ файлов…' : 'Нет файлов, которые можно показать'}</p>

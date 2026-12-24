@@ -29,7 +29,10 @@ export function MergeView({ onBack }: { onBack: () => void }) {
   const [fileName, setFileName] = useState('merged_document.pdf')
 
   const [previewOpen, setPreviewOpen] = usePreviewOpen()
-  const [activeId, setActiveId] = useState<string | null>(null)
+  const [chosenId, setActiveId] = useState<string | null>(null)
+  // Удалённый или пропущенный файл больше не выбран.
+  const chosen = chosenId ? files.items[chosenId] : undefined
+  const activeId = chosen && chosen.status !== 'skipped' ? chosenId : null
 
   const add = useCallback((paths: string[]) => void files.addPaths(paths), [files.addPaths])
   const dragging = useWindowDrop(add, !job.running)
@@ -137,7 +140,7 @@ export function MergeView({ onBack }: { onBack: () => void }) {
                 activeId={previewOpen ? activeId : null}
                 onActivate={setActiveId}
               />
-              {previewOpen && <MergePreview items={active} activeId={activeId} />}
+              {previewOpen && <MergePreview items={files.list} activeId={activeId} />}
             </div>
           </>
         )}

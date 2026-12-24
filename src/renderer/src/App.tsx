@@ -45,10 +45,9 @@ export function App() {
   useEffect(() => {
     const root = document.documentElement
     root.dataset.theme = dark ? 'dark' : 'light'
-    const native = !!tools?.nativeGlass && !glassFallback
+    const native = window.pdf.nativeGlass && !glassFallback
     root.dataset.glass = glass ? (native ? 'native' : 'emulated') : 'off'
-    root.dataset.platform = tools?.platform ?? ''
-  }, [glass, dark, tools, glassFallback])
+  }, [glass, dark, glassFallback])
 
   useEffect(() => {
     void window.pdf.setAppearance({ glass, dark, theme })

@@ -175,6 +175,8 @@ export interface ToolsInfo {
   cpus: number
   /** Установлен Microsoft Word (только Windows): конвертация через него. */
   msWord: boolean
+  /** Установленный Word умеет открывать PDF (Word 2013 и новее). */
+  msWordPdf: boolean
   /** Путь к LibreOffice (soffice), если найден. */
   libreoffice: string | null
 }
@@ -213,11 +215,16 @@ export interface PreviewSource {
   /** Копия сделана встроенным конвертером — вёрстка может немного отличаться от Word. */
   approximate?: boolean
 }
-export type PreviewResult = PreviewSource | { error: string } | { cancelled: true }
+/** busy — Word занят заданием, предпросмотр этого формата возможен после его завершения. */
+export type PreviewResult = PreviewSource | { error: string } | { cancelled: true } | { busy: true }
+/** Текущее состояние файла на диске. */
+export type FileStamp = { size: number; mtimeMs: number } | { error: string }
 
 export interface PdfApi {
   /** process.platform: в Windows сравнение путей не учитывает регистр. */
   platform: string
+  /** ОС умеет системное стекло (известно сразу, без запроса к main-процессу). */
+  nativeGlass: boolean
   tools(): Promise<ToolsInfo>
   pickFiles(kind?: FileKind): Promise<string[]>
   pickFolder(): Promise<string | null>
@@ -239,6 +246,10 @@ export interface PdfApi {
    * временный PDF; новый вызов отменяет незаконченную подготовку предыдущего документа.
    */
   preview(path: string): Promise<PreviewResult>
+  /** Отменяет подготовку предпросмотра (панель закрыта, экран сменился). */
+  cancelPreview(): Promise<void>
+  /** Размер и время изменения файла сейчас: после добавления в список он мог измениться. */
+  stat(path: string): Promise<FileStamp>
   startJob(job: JobRequest): Promise<string>
   cancelJob(jobId: string): Promise<void>
   onFileProgress(cb: (p: FileProgress[]) => void): () => void

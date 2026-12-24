@@ -2,7 +2,9 @@
 // PDFSTUDIO_SHOTS=<папка> — сохранить снимки экранов.
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, rmSync, copyFileSync } from 'node:fs'
+import { mkdirSync, rmSync, copyFileSync, writeFileSync } from 'node:fs'
+import { execFileSync } from 'node:child_process'
+import { PDFDocument } from 'pdf-lib'
 import { join, resolve } from 'node:path'
 import { createRequire } from 'node:module'
 
@@ -157,6 +159,85 @@ test('PDF в Word: предпросмотр PDF и готового докуме
   await page.waitForSelector('.progress-bar .done', { timeout: 60_000 })
   await page.waitForFunction(() => document.querySelector('.thumbs-tools .name').textContent === 'rich2.docx' && document.querySelector('.thumb img'), null, { timeout: 30_000 })
   await shot('pdf2word')
+  await back()
+})
+
+test('объединение: номера файлов — как в списке, даже если показан один', async () => {
+  await open('Объединить PDF', [file('locked.pdf', '1-locked.pdf'), file('rich.pdf', '2-rich.pdf')])
+  await thumbs(2)
+  assert.deepEqual(await caps(), ['Файл 2, стр. 1', 'Файл 2, стр. 2'])
+  await page.click('.row:has-text("2-rich.pdf")')
+  await page.waitForSelector('.thumb.active')
+  await page.click('.row:has-text("1-locked.pdf") button:text("Пропустить")')
+  assert.deepEqual(await caps(), ['Файл 2, стр. 1', 'Файл 2, стр. 2'])
+  await page.click('.row:has-text("2-rich.pdf") [title="Убрать из списка"]')
+  assert.equal(await page.$('.row.active'), null)
+  await back()
+})
+
+test('объединение: сетка прокручивается за переставленным файлом', async () => {
+  const names = ['a', 'b', 'c', 'd', 'e', 'f'].map((n) => file('text.pdf', `${n}-order.pdf`))
+  await open('Объединить PDF', names)
+  await thumbs(5)
+  await page.click('.row:has-text("a-order.pdf")')
+  await page.waitForSelector('.thumb.active')
+  await page.click('.files-toolbar button:text("А→Я")')
+  // a-order.pdf — в самый конец: пять раз «Вниз»
+  for (let i = 0; i < 5; i++) await page.click('.row:has-text("a-order.pdf") [title="Вниз"]')
+  await page.waitForFunction(() => document.querySelector('.thumbs').scrollTop > 500 && document.querySelector('.thumb.active img'))
+  // пакет больше предела открытых документов — ложных ошибок открытия нет
+  assert.equal(await page.$('.thumbs-errors'), null)
+  await back()
+})
+
+test('файл пересохранён, пока он в списке', async () => {
+  const p = file('text.pdf', 'changing.pdf')
+  await open('Разделить PDF', [p])
+  await thumbs(5)
+  writeFileSync(p, execFileSync('qpdf', [join(fx, 'text.pdf'), '--pages', '.', '1-3', '--', '-']))
+  await page.evaluate(() => window.dispatchEvent(new Event('focus')))
+  await page.waitForFunction(() => document.querySelectorAll('.thumb').length === 3 && document.querySelectorAll('.thumb img').length === 3)
+  await back()
+})
+
+test('удалённый после анализа файл: причина и «Повторить»', async () => {
+  const p = file('rich.pdf', 'vanished.pdf')
+  // файл исчезает до того, как предпросмотр его откроет
+  await page.evaluate(() => localStorage.setItem('pdfstudio.preview.open', 'false'))
+  await open('Объединить PDF', [file('text.pdf', 'stays.pdf'), p])
+  await page.waitForFunction(() => !document.querySelector('.row .spinner'))
+  rmSync(p)
+  await page.click('.preview-toggle')
+  await page.click('.row:has-text("vanished.pdf")')
+  await page.waitForSelector('.thumbs-errors:has-text("vanished.pdf")')
+  copyFileSync(join(fx, 'rich.pdf'), p)
+  await page.click('.thumbs-errors button')
+  await page.waitForSelector('.thumbs-errors', { state: 'detached' })
+  await page.waitForSelector('.thumb.active img')
+  await back()
+})
+
+test('очень длинная узкая страница рисуется', async () => {
+  const doc = await PDFDocument.create()
+  doc.addPage([20, 14000]).drawText('x', { x: 5, y: 7000 })
+  const p = join(dir, 'receipt.pdf')
+  writeFileSync(p, await doc.save())
+  await open('Разделить PDF', [p])
+  await thumbs(1)
+  await back()
+})
+
+test('повреждённый файл без выбора в списке: причина видна сразу; вкладка сбрасывается новым запуском', async () => {
+  await open('Сжать PDF', [file('broken.pdf', 'only-broken.pdf')])
+  await page.waitForSelector('text=Страницы не показать')
+  await back()
+  await open('Сжать PDF', [file('docscan.pdf', 'again.pdf')])
+  await thumbs(1)
+  for (let i = 0; i < 2; i++) {
+    await page.click('.btn.big')
+    await page.waitForFunction((i) => new RegExp(`_compressed${i ? ' \\(2\\)' : ''}\\.pdf$`).test(document.querySelector('.thumbs-tools .name').textContent), i, { timeout: 60_000 })
+    if (!i) await page.click('.seg.small button:text("Исходный")')
+  }
   await back()
 })
 

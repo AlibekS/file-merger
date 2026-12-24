@@ -3,7 +3,7 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import { Icon } from '../icons'
-import { DocPool, type PreviewDoc } from '../pdf-docs'
+import { ClosedError, docKey, withDoc, type PreviewDoc } from '../pdf-docs'
 
 const ZOOMS = [1, 1.5, 2, 3, 4]
 /** Предел стороны холста: крупнее Chromium может не выделить память. */
@@ -21,7 +21,6 @@ interface Props {
 
 export function Lightbox({ total, n, resolve, onNavigate, onClose, selected, onToggle }: Props) {
   const { doc, page } = resolve(n)
-  const pool = useRef<DocPool | null>(null)
   const root = useRef<HTMLDivElement>(null)
   const stage = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
@@ -29,15 +28,6 @@ export function Lightbox({ total, n, resolve, onNavigate, onClose, selected, onT
   const [area, setArea] = useState({ w: 0, h: 0 })
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
-
-  useEffect(() => {
-    const p = new DocPool(2)
-    pool.current = p
-    return () => {
-      pool.current = null
-      p.destroy()
-    }
-  }, [])
 
   // Фокус — в окно просмотра, после закрытия — обратно на миниатюру.
   useEffect(() => {
@@ -61,9 +51,8 @@ export function Lightbox({ total, n, resolve, onNavigate, onClose, selected, onT
     let stop: (() => void) | undefined
     setBusy(true)
     setError(null)
-    void (async () => {
-      try {
-        const pdf = await pool.current!.get(doc)
+    const draw = (): Promise<void> =>
+      withDoc(doc, async (pdf) => {
         const p = await pdf.getPage(page)
         if (cancelled) return
         const base = p.getViewport({ scale: 1 })
@@ -82,7 +71,6 @@ export function Lightbox({ total, n, resolve, onNavigate, onClose, selected, onT
         const task = p.render({ canvasContext: ctx, viewport: vp })
         stop = () => task.cancel()
         await task.promise
-        p.cleanup()
         const c = canvas.current
         if (cancelled || !c) return
         c.width = off.width
@@ -91,18 +79,24 @@ export function Lightbox({ total, n, resolve, onNavigate, onClose, selected, onT
         c.style.height = `${base.height * css}px`
         c.getContext('2d')!.drawImage(off, 0, 0)
         c.dataset.page = String(n)
-        setBusy(false)
+      })
+    void (async () => {
+      try {
+        // файл пересохранили, пока он был открыт, — читаем новую версию
+        await draw().catch((e) => {
+          if (e instanceof ClosedError && !cancelled) return draw()
+          throw e
+        })
       } catch (e) {
-        if (cancelled) return
-        setError((e as Error).message)
-        setBusy(false)
+        if (!cancelled) setError((e as Error).message)
       }
+      if (!cancelled) setBusy(false)
     })()
     return () => {
       cancelled = true
       stop?.()
     }
-  }, [doc.path, doc.size, doc.password, page, zoom, area.w, area.h])
+  }, [docKey(doc), page, zoom, area.w, area.h])
 
   // Новая страница — с начала листа.
   useEffect(() => {

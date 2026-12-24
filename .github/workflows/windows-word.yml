@@ -4,9 +4,9 @@ name: Windows Word bridge
 on:
   push:
     branches: ['claude/**']
-    paths: ['src/main/**', 'src/shared/**', 'tests/win/**', 'package-lock.json', '.github/workflows/windows-word.yml']
+    paths: ['src/**', 'tests/win/**', 'electron.vite.config.ts', 'package.json', 'package-lock.json', '.github/workflows/windows-word.yml']
   pull_request:
-    paths: ['src/main/**', 'src/shared/**', 'tests/win/**', 'package-lock.json', '.github/workflows/windows-word.yml']
+    paths: ['src/**', 'tests/win/**', 'electron.vite.config.ts', 'package.json', 'package-lock.json', '.github/workflows/windows-word.yml']
   workflow_dispatch:
 
 permissions:
@@ -34,4 +34,4 @@ jobs:
       - name: Calls received by fake Word
         if: always()
         shell: powershell
-        run: Get-Content tests/.tmp/fakeword/calls.log -Encoding UTF8
+        run: Get-Content tests/.tmp/*/calls.log -Encoding UTF8

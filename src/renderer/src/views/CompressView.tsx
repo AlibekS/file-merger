@@ -171,7 +171,7 @@ export function CompressView({ onBack, tools }: { onBack: () => void; tools: Too
             />
             <div className={previewOpen ? 'split-body' : 'list-body'}>
               <FileList items={files.list} renderRow={renderRow} activeId={previewOpen ? activeId : null} onActivate={setActiveId} />
-              {previewOpen && <PreviewPane item={active} resultLabel="Сжатый" />}
+              {previewOpen && <PreviewPane item={active} resultLabel="Сжатый" running={job.running} />}
             </div>
           </>
         )}

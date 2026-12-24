@@ -38,8 +38,10 @@ export interface PdfImage {
   width: number
   height: number
   mime: 'image/jpeg' | 'image/png'
-  /** Содержимое в base64. */
+  /** Содержимое в base64; пустое, если изображение с тем же key уже было раньше на этой странице. */
   data: string
+  /** Одинаковые изображения страницы имеют одинаковый ключ (уникальный в пределах документа). */
+  key?: string
 }
 
 export type PdfBlock = PdfParagraph | PdfImage

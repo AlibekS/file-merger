@@ -26,7 +26,14 @@ function pageHeight(section: HTMLElement): number {
  * которая возвращается для размещения на следующем листе.
  */
 function splitTable(table: HTMLTableElement, rowIndex: number): HTMLTableElement {
-  const rows = [...table.rows]
+  return tableWithRows(
+    table,
+    [...table.rows].slice(rowIndex).filter((r) => r.parentElement?.tagName !== 'THEAD')
+  )
+}
+
+/** Копия таблицы (колонки, шапка) с перенесёнными в неё строками rows. */
+function tableWithRows(table: HTMLTableElement, rows: HTMLTableRowElement[]): HTMLTableElement {
   const clone = table.cloneNode(false) as HTMLTableElement
   for (const child of [...table.children]) {
     if (child.tagName === 'COLGROUP') clone.appendChild(child.cloneNode(true))
@@ -34,11 +41,99 @@ function splitTable(table: HTMLTableElement, rowIndex: number): HTMLTableElement
   if (table.tHead) clone.appendChild(table.tHead.cloneNode(true))
   const body = document.createElement('tbody')
   clone.appendChild(body)
-  for (const r of rows.slice(rowIndex)) {
-    if (r.parentElement?.tagName === 'THEAD') continue
-    body.appendChild(r)
-  }
+  for (const r of rows) body.appendChild(r)
   return clone
+}
+
+/** Кусок листа: блок целиком или часть таблицы (строки from…to). */
+type Piece = { el: HTMLElement } | { table: HTMLTableElement; rows: HTMLTableRowElement[]; first: boolean }
+
+/**
+ * Быстрое деление длинного листа с одной колонкой: все блоки измеряются один раз, раскладка по листам
+ * считается по этим размерам, и каждый узел переносится один раз. Так документ на сотни страниц
+ * делится за линейное время (paginate переносит весь остаток документа на каждом листе).
+ * Возвращает получившиеся листы; неточности (таблицы со сложной шапкой и т. п.) доделывает paginate.
+ */
+function splitLinear(page: HTMLElement): HTMLElement[] {
+  const height = pageHeight(page)
+  if (!height || page.offsetHeight <= height + EPS) return [page]
+  const articles = page.querySelectorAll<HTMLElement>(':scope > article')
+  const article = articles[0]
+  if (articles.length !== 1 || !/^(auto|1)$/.test(getComputedStyle(article).columnCount)) return [page]
+
+  // ── измерения (без изменений DOM — один reflow) ──
+  const articleTop = article.getBoundingClientRect().top
+  const room = height - px(getComputedStyle(page).paddingBottom) - (articleTop - page.getBoundingClientRect().top)
+  if (room <= 0) return [page]
+  const pages: Piece[][] = []
+  let cur: Piece[] = []
+  /** Координата исходного листа, которой соответствует верх текущего. */
+  let start = articleTop
+  const newPage = (at: number): void => {
+    pages.push(cur)
+    cur = []
+    start = at
+  }
+  for (const el of [...article.children] as HTMLElement[]) {
+    const box = el.getBoundingClientRect()
+    const margin = px(getComputedStyle(el).marginTop)
+    if (box.bottom - start <= room + EPS) {
+      cur.push({ el })
+      continue
+    }
+    if (!(el instanceof HTMLTableElement)) {
+      // Блок выше целого листа остаётся один на своём листе.
+      if (cur.length) newPage(box.top - margin)
+      cur.push({ el })
+      continue
+    }
+    const rows = [...el.rows].filter((r) => r.parentElement?.tagName !== 'THEAD')
+    const rects = rows.map((r) => r.getBoundingClientRect())
+    /** От верха таблицы до первой строки: шапка повторяется на каждом листе. */
+    const head = rows.length ? rects[0].top - box.top + margin : 0
+    let from = 0
+    for (;;) {
+      let r = from
+      while (r < rows.length && rects[r].bottom - start <= room + EPS) r++
+      if (r >= rows.length) break
+      if (r === from) {
+        if (cur.length) {
+          newPage(rects[from].top - head)
+          continue
+        }
+        r++ // строка выше целого листа
+        if (r >= rows.length) break
+      }
+      cur.push({ table: el, rows: rows.slice(from, r), first: from === 0 })
+      newPage(rects[r].top - head)
+      from = r
+    }
+    cur.push(from ? { table: el, rows: rows.slice(from), first: false } : { el })
+  }
+  pages.push(cur)
+  if (pages.length === 1) return [page]
+
+  // ── сборка листов ──
+  const header = page.querySelector(':scope > header')
+  const footer = page.querySelector(':scope > footer')
+  const result = [page]
+  const fragment = document.createDocumentFragment()
+  for (const pieces of pages.slice(1)) {
+    const next = page.cloneNode(false) as HTMLElement
+    if (header) next.appendChild(header.cloneNode(true))
+    const body = article.cloneNode(false) as HTMLElement
+    for (const piece of pieces) {
+      // первая часть таблицы остаётся самой таблицей: остальные строки из неё уходят дальше
+      if ('el' in piece) body.appendChild(piece.el)
+      else body.appendChild(piece.first ? piece.table : tableWithRows(piece.table, piece.rows))
+    }
+    next.appendChild(body)
+    if (footer) next.appendChild(footer.cloneNode(true))
+    fragment.appendChild(next)
+    result.push(next)
+  }
+  page.after(fragment)
+  return result
 }
 
 /** Разрезает переполненный лист на несколько листов того же формата. */
@@ -166,7 +261,7 @@ async function main(): Promise<{ pages: number }> {
   await waitForResources(container)
   const initial = [...container.querySelectorAll<HTMLElement>('.docx-wrapper > section.docx')]
   if (!initial.length) throw new Error('в документе нет содержимого')
-  for (const s of initial) paginate(s)
+  for (const s of initial) for (const part of splitLinear(s)) paginate(part)
   const sections = [...container.querySelectorAll<HTMLElement>('.docx-wrapper > section.docx')]
   applyPrintLayout(sections)
   return { pages: sections.length }

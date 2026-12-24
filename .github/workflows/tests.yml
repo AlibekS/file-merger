@@ -1,0 +1,36 @@
+name: Tests
+
+on:
+  push:
+    branches: ['claude/**', main]
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install engines and fixtures tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qpdf ghostscript libreoffice-writer libreoffice-draw xvfb fonts-dejavu fonts-liberation poppler-utils
+          pip install --quiet reportlab pillow python-docx
+      - run: npm ci
+      - run: npm install --no-save --no-audit --no-fund playwright@1
+        env:
+          PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: '1'
+      - run: npm run typecheck
+      - run: xvfb-run -a npm test

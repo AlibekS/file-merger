@@ -6,7 +6,7 @@
 
 import { BrowserWindow } from 'electron'
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process'
-import { existsSync, rmSync } from 'node:fs'
+import { existsSync, lstatSync, rmSync } from 'node:fs'
 import { copyFile, mkdir, open, readdir, rm, writeFile } from 'node:fs/promises'
 import { delimiter, dirname, extname, join } from 'node:path'
 import { cpus, tmpdir } from 'node:os'
@@ -15,6 +15,7 @@ import { pathToFileURL } from 'node:url'
 import type { FileInfo, WordEngine } from '../shared/types'
 import { OOXML_EXTENSIONS, extOf } from '../shared/formats'
 import { CancelledError, killPid, killProcessTree, run } from './proc'
+import { PasswordError } from './engine'
 import { WIN_MAX_PATH, commit, safeRm, stem, tempSibling } from './fsutil'
 
 const isWin = process.platform === 'win32'
@@ -22,16 +23,42 @@ const isMac = process.platform === 'darwin'
 
 // ───────────────────────── Поиск движков ─────────────────────────
 
-let wordCache: Promise<boolean> | null = null
+/** Установленный Microsoft Word; major — основной номер версии (16, 15, 14…), если его удалось узнать. */
+export interface WordInfo {
+  major: number | null
+}
 
-const REG = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'reg.exe')
+/** Импорт PDF появился в Word 2013. */
+export const WORD_PDF_IMPORT_VERSION = 15
 
-/** Значение по умолчанию раздела реестра (или null). */
-async function regDefault(key: string): Promise<string | null> {
-  const r = await run(existsSync(REG) ? REG : 'reg', ['query', key, '/ve']).catch(() => null)
-  if (!r || r.code !== 0) return null
-  const m = /REG_(?:EXPAND_)?SZ[ \t]+(.+)$/m.exec(r.stdout)
-  return m ? m[1].trim() : null
+let wordCache: Promise<WordInfo | null> | null = null
+
+const SYSTEM32 = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32')
+
+/**
+ * Значения по умолчанию разделов реестра (null — раздела или значения нет). Все разделы читаются одним
+ * запуском cmd. reg.exe пишет в кодировке консоли (в русской Windows — CP866), поэтому консоль
+ * переключается на UTF-8: иначе кириллица в пути к Word превратилась бы в «кракозябры».
+ */
+function regDefaults(keys: string[]): Promise<(string | null)[]> {
+  const mark = '@@pdfstudio@@'
+  const reg = `"${join(SYSTEM32, 'reg.exe')}"`
+  const script = ['chcp 65001>nul', ...keys.flatMap((k) => [`echo ${mark}`, `${reg} query "${k}" /ve 2>nul`])].join(' & ')
+  return new Promise((resolve) => {
+    const child = spawn(join(SYSTEM32, 'cmd.exe'), ['/d', '/s', '/c', `"${script}"`], {
+      windowsHide: true,
+      windowsVerbatimArguments: true,
+      stdio: ['ignore', 'pipe', 'ignore']
+    })
+    let out = ''
+    child.stdout.setEncoding('utf8')
+    child.stdout.on('data', (d: string) => (out += d))
+    child.on('error', () => resolve(keys.map(() => null)))
+    child.on('close', () => {
+      const parts = out.split(mark).slice(1)
+      resolve(keys.map((_, i) => /REG_(?:EXPAND_)?SZ[ \t]+(.+)$/m.exec(parts[i] ?? '')?.[1].trim() ?? null))
+    })
+  })
 }
 
 /** Путь к .exe из командной строки COM-сервера: «"C:\…\WINWORD.EXE" /Automation». */
@@ -41,34 +68,47 @@ function exeFromCommand(cmd: string): string | null {
   return m[1].replace(/%([^%]+)%/g, (all, name: string) => process.env[name] ?? all)
 }
 
+/** Существует ли файл; lstat видит и псевдонимы приложений Microsoft Store, которые existsSync не открывает. */
+function exeExists(path: string): boolean {
+  try {
+    lstatSync(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
 /**
  * Установлен ли Microsoft Word. Одного ключа HKCR\Word.Application недостаточно: он остаётся после
  * удаления Office и встречается у предустановленных заглушек Microsoft 365. Поэтому проверяем, что
- * зарегистрированный COM-сервер (или App Paths) указывает на существующий WINWORD.EXE.
+ * зарегистрированный COM-сервер (или App Paths) указывает на существующий WINWORD.EXE. У Office из
+ * Microsoft Store классической регистрации COM нет — его находим по App Paths.
  */
-export function hasMsWord(): Promise<boolean> {
-  if (!isWin || process.env.PDFSTUDIO_MSWORD === 'none') return Promise.resolve(false)
+export function findMsWord(): Promise<WordInfo | null> {
+  if (!isWin || process.env.PDFSTUDIO_MSWORD === 'none') return Promise.resolve(null)
   wordCache ??= (async () => {
-    const clsid = await regDefault('HKCR\\Word.Application\\CLSID')
-    const keys = [
-      ...(clsid
-        ? [
+    const [clsid, curVer, ...paths] = await regDefaults([
+      'HKCR\\Word.Application\\CLSID',
+      'HKCR\\Word.Application\\CurVer',
+      'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Winword.exe',
+      'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Winword.exe'
+    ])
+    const servers =
+      clsid && /^\{[0-9a-f-]+\}$/i.test(clsid)
+        ? await regDefaults([
             `HKCR\\CLSID\\${clsid}\\LocalServer32`,
             `HKCR\\WOW6432Node\\CLSID\\${clsid}\\LocalServer32`,
             `HKLM\\SOFTWARE\\Microsoft\\Office\\ClickToRun\\REGISTRY\\MACHINE\\Software\\Classes\\CLSID\\${clsid}\\LocalServer32`
-          ]
-        : []),
-      'HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Winword.exe',
-      'HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\Winword.exe'
-    ]
-    if (!clsid) return false
-    for (const key of keys) {
-      const value = await regDefault(key)
+          ])
+        : []
+    const found = [...servers, ...paths].some((value) => {
       const exe = value && exeFromCommand(value)
-      if (exe && /winword\.exe$/i.test(exe) && existsSync(exe)) return true
-    }
-    return false
-  })().catch(() => false)
+      return !!exe && /winword\.exe$/i.test(exe) && exeExists(exe)
+    })
+    if (!found) return null
+    const major = Number(/\.(\d+)$/.exec(curVer ?? '')?.[1])
+    return { major: major || null }
+  })().catch(() => null)
   return wordCache
 }
 
@@ -146,6 +186,7 @@ export async function inspectDocument(id: string, path: string): Promise<FileInf
 // (DISP_E_PARAMNOTFOUND), а как пустое значение VT_EMPTY, и Documents.Open завершается ошибкой E_POINTER —
 // «Ссылка на объект не указывает на экземпляр объекта». Проверяется в tests/win (заглушка Word).
 const WORD_SCRIPT = String.raw`
+param([string]$mode = 'pdf')
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
 function Send([string]$s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
@@ -183,6 +224,17 @@ function Open-Document([string]$src) {
     return $docs.Open($src, $false, $true, $false, 'pdfstudio-no-password')
   }
 }
+function Save-Document($doc, [string]$dst, [int]$format) {
+  # AddToRecentFiles = $false: временный файл не должен попасть в «Последние документы» Word.
+  $null = Invoke-Named $doc $(if ((Word-Major) -lt 14) { 'SaveAs' } else { 'SaveAs2' }) ([ordered]@{
+    FileName = $dst; FileFormat = $format; AddToRecentFiles = $false
+  })
+}
+function Word-Major {
+  $n = 0
+  if ([int]::TryParse(([string]$word.Version).Split('.')[0], [ref]$n)) { return $n }
+  return 99
+}
 function WordPids { @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) }
 try {
   Add-Type -Namespace PdfStudio -Name Win32 -MemberDefinition @'
@@ -214,15 +266,42 @@ function Start-Word {
   $script:wordPid = $wpid
   return $w
 }
-function Disable-PdfWarning {
+function Disable-PdfWarning([string]$version) {
   # Word 2013+ при открытии PDF спрашивает «Word преобразует PDF в редактируемый документ…»:
   # DisplayAlerts это окно не подавляет, поэтому отключаем его параметром Word (только этот).
+  # Возвращает $true, если параметра ещё не было и он записан.
+  try {
+    $k = 'HKCU:\Software\Microsoft\Office\' + $version + '\Word\Options'
+    # -Force создаёт и недостающие родительские разделы (Word ещё ни разу не запускали).
+    if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null }
+    $old = (Get-ItemProperty -Path $k -Name DisableConvertPdfWarning -ErrorAction SilentlyContinue).DisableConvertPdfWarning
+    if ($old -eq 1) { return $false }
+    New-ItemProperty -Path $k -Name DisableConvertPdfWarning -Value 1 -PropertyType DWord -Force | Out-Null
+    return $true
+  } catch { return $false }
+}
+function Stop-Word {
+  if ($script:word -eq $null) { return }
+  try { $script:word.Quit(0) } catch {}
+  try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($script:word) } catch {}
+  $script:word = $null
+}
+function Prepare-PdfImport {
+  if ((Word-Major) -lt 15) { throw 'открывать PDF умеет только Word 2013 или новее' }
   if ($script:pdfWarningOff) { return }
   $script:pdfWarningOff = $true
+  # Обычно параметр уже записан до запуска Word (см. ниже). Если версию узнать не удалось и он появился
+  # только сейчас — перезапускаем Word, чтобы тот его прочитал.
+  if (Disable-PdfWarning $word.Version) {
+    Stop-Word
+    $script:word = Start-Word
+    Send ('PID ' + $script:wordPid)
+  }
+}
+if ($mode -eq 'docx') {
   try {
-    $k = 'HKCU:\Software\Microsoft\Office\' + $word.Version + '\Word\Options'
-    if (-not (Test-Path $k)) { New-Item -Path $k | Out-Null }
-    New-ItemProperty -Path $k -Name DisableConvertPdfWarning -Value 1 -PropertyType DWord -Force | Out-Null
+    $cur = [string](Get-Item 'Registry::HKEY_CLASSES_ROOT\Word.Application\CurVer').GetValue('')
+    if ($cur -match '\.(\d+)$') { [void](Disable-PdfWarning ($Matches[1] + '.0')) }
   } catch {}
 }
 Send ('BOOT ' + ((WordPids) -join ','))
@@ -236,19 +315,19 @@ try {
     try {
       $job = $utf8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json
       if ($word -eq $null) { $word = Start-Word; Send ('PID ' + $script:wordPid) }
-      if ($job.op -eq 'docx') { Disable-PdfWarning }
+      if ($job.op -eq 'docx') { Prepare-PdfImport }
       $doc = Open-Document ([string]$job.src)
       if ($doc -eq $null) { throw 'Word не вернул открытый документ' }
       if ($job.op -eq 'docx') {
         # 16 = wdFormatDocumentDefault (.docx)
-        $null = $doc.SaveAs2([string]$job.dst, 16)
+        Save-Document $doc ([string]$job.dst) 16
       } else {
         # 17 = wdExportFormatPDF; закладки из заголовков, теги структуры, растр для отсутствующих шрифтов.
         try {
           $null = $doc.ExportAsFixedFormat([string]$job.dst, 17, $false, 0, 0, 1, 1, 0, $true, $true, 1, $true, $true, $false)
         } catch {
           # 17 = wdFormatPDF: тот же PDF без закладок — если экспорт с параметрами не удался.
-          $null = $doc.SaveAs2([string]$job.dst, 17)
+          Save-Document $doc ([string]$job.dst) 17
         }
       }
       Send 'OK'
@@ -265,10 +344,7 @@ try {
     }
   }
 } finally {
-  if ($word -ne $null) {
-    try { $word.Quit(0) } catch {}
-    try { [void][Runtime.InteropServices.Marshal]::ReleaseComObject($word) } catch {}
-  }
+  Stop-Word
 }
 `
 
@@ -276,7 +352,7 @@ const fromB64 = (s: string): string => Buffer.from(s, 'base64').toString('utf8')
 
 /** Документ закрыт паролем: другие движки его тоже не откроют, повторять ими бессмысленно. */
 export class DocumentLockedError extends Error {}
-/** Word не запускается или завис: ждать его снова для каждого следующего файла не стоит. */
+/** Word не запускается: пробовать его для следующих файлов задания бессмысленно. */
 export class WordUnavailableError extends Error {}
 
 /** Ошибка Word по строке ответа «ERR <HRESULT> <base64>». */
@@ -284,7 +360,7 @@ function wordError(line: string, op: WordOp): Error {
   const [, code = '', text = ''] = line.split(' ')
   const msg = fromB64(text).trim().replace(/\s+/g, ' ')
   if (op === 'docx') {
-    if (/password|парол/i.test(msg)) return new DocumentLockedError('PDF защищён паролем — введите пароль к файлу в списке')
+    if (/password|парол/i.test(msg)) return new PasswordError('PDF защищён паролем — введите пароль к файлу')
     if (/permission|protect|restrict|разреш|защищ|огранич/i.test(msg)) {
       return new Error('Microsoft Word не открывает этот PDF из-за ограничений на редактирование — выберите встроенный движок или LibreOffice')
     }
@@ -327,6 +403,9 @@ export class WordSession {
   private preexisting: number[] | null = null
   private scriptPath = join(tmpdir(), `pdfstudio-word-${randomBytes(6).toString('hex')}.ps1`)
 
+  /** op — для чего нужен сеанс: перед «PDF в Word» параметры импорта PDF ставятся до запуска Word. */
+  constructor(private op: WordOp = 'pdf') {}
+
   private start(): Promise<void> {
     if (this.exited) this.reset()
     if (this.ready) return this.ready
@@ -336,7 +415,7 @@ export class WordSession {
       const ps = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
       const child = spawn(
         existsSync(ps) ? ps : 'powershell.exe',
-        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.scriptPath],
+        ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', this.scriptPath, this.op],
         { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] }
       )
       this.child = child
@@ -423,7 +502,8 @@ export class WordSession {
     const tmp = tempSibling(dst) + (op === 'docx' ? '.docx' : '.pdf')
     try {
       const payload = Buffer.from(JSON.stringify({ op, src, dst: tmp }), 'utf8').toString('base64')
-      const reply = this.next(WORD_DOC_TIMEOUT_MS[op], signal)
+      const docTimeout = Number(process.env.PDFSTUDIO_WORD_TIMEOUT_MS) || WORD_DOC_TIMEOUT_MS[op]
+      const reply = this.next(docTimeout, signal)
       this.child!.stdin.write(payload + '\n')
       const line = await reply
       if (line === 'ABORT') {
@@ -433,8 +513,8 @@ export class WordSession {
       }
       if (line === 'TIMEOUT') {
         await this.kill()
-        throw new WordUnavailableError(
-          `Microsoft Word не ответил за ${WORD_DOC_TIMEOUT_MS[op] / 60_000} мин — вероятно, он ждёт ответа в скрытом окне ` +
+        throw new Error(
+          `Microsoft Word не ответил за ${Math.ceil(docTimeout / 60_000)} мин — вероятно, он ждёт ответа в скрытом окне ` +
             '(активация Office, недоступный сетевой шаблон, восстановление документа). Word перезапущен для следующих файлов.'
         )
       }

@@ -1,4 +1,6 @@
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
+import { release } from 'node:os'
+import { hasNativeGlass } from '../shared/platform'
 import type { PdfApi } from '../shared/types'
 
 function subscribe<T>(channel: string, cb: (v: T) => void): () => void {
@@ -9,6 +11,7 @@ function subscribe<T>(channel: string, cb: (v: T) => void): () => void {
 
 const api: PdfApi = {
   platform: process.platform,
+  nativeGlass: hasNativeGlass(process.platform, release()),
   tools: () => ipcRenderer.invoke('app:tools'),
   pickFiles: (kind) => ipcRenderer.invoke('dialog:files', kind),
   pickFolder: () => ipcRenderer.invoke('dialog:folder'),
@@ -19,6 +22,8 @@ const api: PdfApi = {
   forget: (scope, ids) => ipcRenderer.invoke('files:forget', scope, ids),
   onRatios: (cb) => subscribe('files:ratios', cb),
   preview: (path) => ipcRenderer.invoke('files:preview', path),
+  cancelPreview: () => ipcRenderer.invoke('files:preview-cancel'),
+  stat: (path) => ipcRenderer.invoke('files:stat', path),
   startJob: (job) => ipcRenderer.invoke('job:start', job),
   cancelJob: (id) => ipcRenderer.invoke('job:cancel', id),
   onFileProgress: (cb) => subscribe('job:file', cb),

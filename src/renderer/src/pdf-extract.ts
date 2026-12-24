@@ -514,15 +514,28 @@ async function extractPage(n: number): Promise<PdfPageModel> {
     const blocks: PdfBlock[] = [...paragraphs]
 
     // Изображения (кроме фона на всю страницу у отсканированных документов с текстовым слоем).
-    for (const im of images) {
-      if (im === coverImage) continue
-      const obj = im.inline ?? (im.id ? await getObj(page, im.id) : null)
+    // Объекты запрашиваются разом: ненайденные ждут один общий таймаут, а не каждый свой.
+    const wanted = images.filter((im) => im !== coverImage)
+    const objects = new Map<string, unknown>()
+    await Promise.all([...new Set(wanted.map((im) => im.id))].map(async (id) => id && objects.set(id, await getObj(page, id))))
+    // Логотип или значок, повторённый на странице, кодируется и передаётся один раз.
+    const encoded = new Set<string>()
+    for (const im of wanted) {
+      const obj = im.inline ?? (im.id ? objects.get(im.id) : null)
       if (!obj) continue
       const [nw, nh] = naturalSize(obj)
       if (!nw || !nh) continue
       const k = Math.min(1, (im.width / 72) * IMAGE_DPI / nw, MAX_IMAGE_PX / Math.max(nw, nh))
-      const canvas = imageToCanvas(obj as ImgData, Math.max(1, Math.round(nw * k)), Math.max(1, Math.round(nh * k)))
-      if (!canvas) continue
+      const cw = Math.max(1, Math.round(nw * k))
+      const ch = Math.max(1, Math.round(nh * k))
+      const key = im.id ? `${n}:${im.id}:${cw}x${ch}` : undefined
+      let data = ''
+      if (!key || !encoded.has(key)) {
+        const canvas = imageToCanvas(obj as ImgData, cw, ch)
+        if (!canvas) continue
+        data = toJpeg(canvas)
+        if (key) encoded.add(key)
+      }
       blocks.push({
         type: 'img',
         top: im.top,
@@ -532,7 +545,8 @@ async function extractPage(n: number): Promise<PdfPageModel> {
         height: im.height,
         spaceBefore: 0,
         mime: 'image/jpeg',
-        data: toJpeg(canvas)
+        data,
+        key
       })
     }
     blocks.sort((a, b) => a.top - b.top)

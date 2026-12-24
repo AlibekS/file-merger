@@ -1,18 +1,19 @@
 import { app, BrowserWindow, dialog, ipcMain, nativeTheme, powerMonitor, protocol, screen, shell } from 'electron'
 import { join, resolve as resolvePath } from 'node:path'
 import { release as osRelease } from 'node:os'
-import { open, type FileHandle } from 'node:fs/promises'
+import { open, stat, type FileHandle } from 'node:fs/promises'
 import { Readable } from 'node:stream'
 import { collectFiles, pathKey } from './fsutil'
 import { inspect, sampleRatios } from './engine'
-import { cleanupLibreOfficeProfiles, findLibreOffice, hasMsWord, inspectDocument, killWordSessions } from './word'
+import { WORD_PDF_IMPORT_VERSION, cleanupLibreOfficeProfiles, findLibreOffice, findMsWord, inspectDocument, killWordSessions } from './word'
 import { EXTENSIONS, isWordFile } from '../shared/formats'
+import { hasNativeGlass } from '../shared/platform'
 import { findTools } from './tools'
-import { startJob, cancelJob, concurrency, hasActiveJobs, isJobOutput, onJobsIdle, abortAllJobs } from './jobs'
-import { cleanupPreviews, preparePreview } from './preview'
+import { startJob, cancelJob, concurrency, hasActiveJobs, isJobOutput, onJobsIdle, abortAllJobs, wasCompressed } from './jobs'
+import { cancelPreview, cleanupPreviews, preparePreview, setPreviewBusyCheck } from './preview'
 import { run, runPool } from './proc'
 import { initUpdater } from './updater'
-import type { FileInfo, FileKind, JobRequest, PreviewResult, ToolsInfo } from '../shared/types'
+import type { FileInfo, FileKind, FileStamp, JobRequest, PreviewResult, ToolsInfo } from '../shared/types'
 
 const isMac = process.platform === 'darwin'
 const isWin = process.platform === 'win32'
@@ -33,14 +34,7 @@ const QUIT_TIMEOUT_MS = 10_000
 /** Только файлы, выбранные пользователем, доступны через протокол (ключи — pathKey). */
 const allowedFiles = new Set<string>()
 
-function supportsNativeGlass(): boolean {
-  if (isMac) return true
-  if (isWin) {
-    const build = Number(osRelease().split('.')[2] ?? 0)
-    return build >= 22621 // Windows 11 22H2+: Mica / Acrylic
-  }
-  return false
-}
+const supportsNativeGlass = (): boolean => hasNativeGlass(process.platform, osRelease())
 
 let win: BrowserWindow | null = null
 let glassOn = false
@@ -186,6 +180,7 @@ function registerProtocol(): void {
     // программой в Windows) возвращается статусом, а не обрывом потока посреди ответа.
     let fh: FileHandle
     let size: number
+    let etag: string
     try {
       fh = await open(path, 'r')
     } catch (e) {
@@ -195,7 +190,9 @@ function registerProtocol(): void {
       return textResponse(500, `Не удалось открыть файл (${code ?? 'ошибка'})`)
     }
     try {
-      size = (await fh.stat()).size
+      const st = await fh.stat()
+      size = st.size
+      etag = `"${st.size}-${Math.round(st.mtimeMs)}"`
     } catch {
       await fh.close().catch(() => undefined)
       return textResponse(500, 'Не удалось прочитать файл')
@@ -203,8 +200,11 @@ function registerProtocol(): void {
     const headers: Record<string, string> = {
       'Content-Type': 'application/pdf',
       'Accept-Ranges': 'bytes',
+      // по ETag читатель замечает, что файл пересохранили между запросами частей
+      ETag: etag,
+      'Cache-Control': 'no-store',
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length'
+      'Access-Control-Expose-Headers': 'Accept-Ranges, Content-Range, Content-Length, ETag'
     }
     const range = request.headers.get('Range')
     const m = range ? /bytes=(\d*)-(\d*)/.exec(range) : null
@@ -229,13 +229,16 @@ function registerProtocol(): void {
 function registerIpc(): void {
   ipcMain.handle('app:tools', async (): Promise<ToolsInfo> => {
     const t = findTools()
+    const word = await findMsWord()
     return {
       platform: process.platform,
       ghostscript: t.gs,
       qpdf: t.qpdf,
       nativeGlass: supportsNativeGlass(),
       cpus: concurrency(),
-      msWord: await hasMsWord(),
+      msWord: !!word,
+      // версия неизвестна — разрешаем: сам мост к Word ещё раз проверит её перед открытием PDF
+      msWordPdf: !!word && (word.major === null || word.major >= WORD_PDF_IMPORT_VERSION),
       libreoffice: findLibreOffice()
     }
   })
@@ -328,7 +331,7 @@ function registerIpc(): void {
     wc: Electron.WebContents
   }
   const sampleQueue: SampleTask[] = []
-  const runningSamples = new Map<string, AbortController>()
+  const runningSamples = new Map<string, { ac: AbortController; task: SampleTask }>()
   const sampleKey = (scope: string, id: string): string => `${scope}\u0000${id}`
   let sampling = 0
   const pumpSamples = (): void => {
@@ -337,11 +340,12 @@ function registerIpc(): void {
     const limit = Math.max(1, Math.floor(concurrency() / 2))
     while (sampling < limit && sampleQueue.length) {
       const t = sampleQueue.shift()!
-      if (t.wc.isDestroyed()) continue
+      // уже сжатому файлу прогноз не нужен — его фактический размер известен
+      if (t.wc.isDestroyed() || wasCompressed(t.id)) continue
       sampling++
       const key = sampleKey(t.scope, t.id)
       const ac = new AbortController()
-      runningSamples.set(key, ac)
+      runningSamples.set(key, { ac, task: t })
       const signal = AbortSignal.any([sampleAbort.signal, ac.signal])
       const p = sampleRatios(t.path, t.pages, t.password, signal)
         .then((ratios) => {
@@ -350,7 +354,7 @@ function registerIpc(): void {
         .catch(() => undefined)
         .finally(() => {
           sampling--
-          if (runningSamples.get(key) === ac) runningSamples.delete(key)
+          if (runningSamples.get(key)?.ac === ac) runningSamples.delete(key)
           activeSamples.delete(p)
           pumpSamples()
         })
@@ -358,6 +362,14 @@ function registerIpc(): void {
     }
   }
   onJobsIdle(pumpSamples)
+  /** Задание важнее прогноза: начатые пробы прерываются и возвращаются в начало очереди. */
+  const pauseSamples = (): void => {
+    for (const { ac, task } of runningSamples.values()) {
+      if (ac.signal.aborted) continue
+      ac.abort()
+      sampleQueue.unshift(task)
+    }
+  }
   ipcMain.handle('files:sample', (e, files: { id: string; path: string; password?: string; pages: number }[], scope = 'default') => {
     for (const f of files) sampleQueue.push({ ...f, scope, wc: e.sender })
     pumpSamples()
@@ -367,10 +379,7 @@ function registerIpc(): void {
     const drop = ids ? new Set(ids) : null
     const hit = (t: { scope: string; id: string }): boolean => t.scope === scope && (!drop || drop.has(t.id))
     for (let i = sampleQueue.length - 1; i >= 0; i--) if (hit(sampleQueue[i])) sampleQueue.splice(i, 1)
-    for (const [key, ac] of runningSamples) {
-      const [sc, id] = key.split('\u0000')
-      if (hit({ scope: sc, id })) ac.abort()
-    }
+    for (const { ac, task } of runningSamples.values()) if (hit(task)) ac.abort()
     const sc = scopes.get(scope)
     if (!sc) return
     if (drop) for (const id of drop) sc.dropped.add(id)
@@ -389,7 +398,25 @@ function registerIpc(): void {
     return r
   })
 
-  ipcMain.handle('job:start', (e, req: JobRequest) => startJob(e.sender, req))
+  ipcMain.handle('files:preview-cancel', () => cancelPreview())
+
+  ipcMain.handle('files:stat', async (_e, path: string): Promise<FileStamp> => {
+    if (!allowedFiles.has(pathKey(path))) return { error: 'Нет доступа к файлу' }
+    try {
+      const st = await stat(path)
+      return { size: st.size, mtimeMs: st.mtimeMs }
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException).code
+      return { error: code === 'ENOENT' ? 'Файл не найден — возможно, он удалён или перемещён' : 'Файл недоступен' }
+    }
+  })
+
+  setPreviewBusyCheck(hasActiveJobs)
+  ipcMain.handle('job:start', (e, req: JobRequest) => {
+    const id = startJob(e.sender, req)
+    pauseSamples()
+    return id
+  })
   ipcMain.handle('job:cancel', (_e, id: string) => cancelJob(id))
   ipcMain.handle('shell:show', (_e, p: string) => shell.showItemInFolder(p))
   ipcMain.handle('shell:open', async (_e, p: string) => {
@@ -404,6 +431,8 @@ function registerIpc(): void {
 }
 
 app.whenReady().then(() => {
+  // Поиск Word (реестр) — заранее, параллельно с открытием окна.
+  void findMsWord()
   registerProtocol()
   registerIpc()
   initUpdater(() => win, {

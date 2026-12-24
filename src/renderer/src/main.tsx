@@ -26,6 +26,9 @@ class ErrorBoundary extends Component<{ children: ReactNode }, { error: Error | 
   }
 }
 
+// До первой отрисовки: от платформы зависят отступы шапки под системные кнопки окна.
+document.documentElement.dataset.platform = window.pdf.platform
+
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <ErrorBoundary>

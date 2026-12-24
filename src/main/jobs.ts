@@ -9,6 +9,7 @@ import { OOXML_EXTENSIONS, extOf } from '../shared/formats'
 import { compressFile, mergeFiles, splitAllPages, extractRanges, PasswordError, MergeInputError } from './engine'
 import { CancelledError, runPool } from './proc'
 import { DocumentLockedError, WordSession, WordUnavailableError, convertBuiltin, convertWithLibreOffice, engineConcurrency, findLibreOffice } from './word'
+import { closePreviewWord } from './preview'
 import { convertPdfToWord, pdfWordConcurrency } from './pdfword'
 import { pathKey, uniquePath, release, stem, ensureDir, sanitizeFileName, rmDirIfEmpty, samePath } from './fsutil'
 import { parseRanges, clampRanges, pagesToRanges, rangeLabel, type PageRange } from '../shared/ranges'
@@ -23,6 +24,13 @@ interface ActiveJob {
 const jobs = new Map<string, ActiveJob>()
 /** Файлы, созданные заданиями (ключи — pathKey): их можно открыть в предпросмотре. */
 const outputs = new Set<string>()
+
+/** id уже сжатых файлов: уточнять для них прогноз пробным сжатием незачем. */
+const compressed = new Set<string>()
+
+export function wasCompressed(fileId: string): boolean {
+  return compressed.has(fileId)
+}
 
 export function isJobOutput(path: string): boolean {
   return outputs.has(pathKey(path))
@@ -165,6 +173,8 @@ function wordFallback(engine: WordEngine): (convert: (e: WordEngine) => Promise<
       await convert(engine)
       return undefined
     }
+    /** Ошибка Word именно на этом файле (null — Word для него не пробовали). */
+    let wordError: Error | null = null
     if (failures < WORD_GIVE_UP || !spare.length) {
       try {
         await convert('word')
@@ -173,22 +183,23 @@ function wordFallback(engine: WordEngine): (convert: (e: WordEngine) => Promise<
       } catch (e) {
         if (e instanceof CancelledError || e instanceof PasswordError || e instanceof DocumentLockedError) throw e
         failures = e instanceof WordUnavailableError ? WORD_GIVE_UP : failures + 1
-        lastError = e as Error
+        lastError = wordError = e as Error
         console.error('Microsoft Word:', e)
       }
     }
-    const wordError = lastError!
+    let spareError: Error | null = null
     for (const e of spare) {
       try {
         await convert(e)
         const by = e === 'builtin' ? ENGINE_NAMES.builtin : `через ${ENGINE_NAMES[e]}`
-        return `Сделано ${by}. ${wordError.message}`
+        return wordError ? `Сделано ${by}. ${wordError.message}` : `Сделано ${by}: Word отказал на предыдущих файлах. ${lastError!.message}`
       } catch (err) {
         if (err instanceof CancelledError || err instanceof PasswordError) throw err
+        spareError ??= err as Error
         console.error(`запасной движок ${e}:`, err)
       }
     }
-    throw wordError
+    throw wordError ?? spareError ?? lastError!
   }
 }
 
@@ -220,6 +231,8 @@ export function startJob(wc: WebContents, req: JobRequest): string {
 
   const run = async (): Promise<Partial<JobProgress>> => {
     for (const f of req.files) rep.file(f.id, 'queued')
+    // Второй экземпляр Word (предпросмотр) делил бы с заданием Normal.dotm и сами документы.
+    if ((req.kind === 'word' || req.kind === 'pdf2word') && req.engine === 'word') await closePreviewWord()
 
     if (req.kind === 'compress') {
       const firstDir = req.files[0] ? outDirFor(req.files[0], req) : undefined
@@ -242,6 +255,7 @@ export function startJob(wc: WebContents, req: JobRequest): string {
               signal,
               onFraction: (x) => rep.fraction(f.id, x)
             })
+            compressed.add(f.id)
             rep.file(f.id, r.optimal ? 'optimal' : 'done', {
               outputSize: r.size,
               outputPath: target,
@@ -308,7 +322,7 @@ export function startJob(wc: WebContents, req: JobRequest): string {
     if (req.kind === 'pdf2word') {
       const engine = req.engine
       const soffice = engine === 'builtin' ? null : findLibreOffice()
-      const session = engine === 'word' ? new WordSession() : null
+      const session = engine === 'word' ? new WordSession('docx') : null
       const convertWith = wordFallback(engine)
       let lastDir: string | undefined
       try {

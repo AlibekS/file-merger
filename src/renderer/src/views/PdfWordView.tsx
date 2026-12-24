@@ -42,10 +42,13 @@ const ENGINES: { id: WordEngine; title: string; desc: string }[] = [
 
 function engineAvailable(id: WordEngine, tools: ToolsInfo | null): boolean {
   if (!tools) return id === 'builtin'
-  if (id === 'word') return tools.msWord
+  if (id === 'word') return tools.msWordPdf
   if (id === 'libreoffice') return !!tools.libreoffice
   return true
 }
+
+/** Word установлен, но импорта PDF в нём ещё нет. */
+const tooOld = (id: WordEngine, tools: ToolsInfo | null): boolean => id === 'word' && !!tools?.msWord && !tools.msWordPdf
 
 export function PdfWordView({ onBack, tools }: { onBack: () => void; tools: ToolsInfo | null }) {
   const files = useFiles('pdf')
@@ -126,7 +129,7 @@ export function PdfWordView({ onBack, tools }: { onBack: () => void; tools: Tool
             />
             <div className={previewOpen ? 'split-body' : 'list-body'}>
               <FileList items={files.list} renderRow={renderRow} activeId={previewOpen ? activeId : null} onActivate={setActiveId} />
-              {previewOpen && <PreviewPane item={active} resultLabel="Готовый DOCX" />}
+              {previewOpen && <PreviewPane item={active} resultLabel="Готовый DOCX" running={job.running} />}
             </div>
           </>
         )}
@@ -147,12 +150,12 @@ export function PdfWordView({ onBack, tools }: { onBack: () => void; tools: Tool
                     aria-checked={engine === e.id}
                     onClick={() => setChosen(e.id)}
                     disabled={job.running || !available}
-                    title={available ? undefined : 'Программа не найдена на этом компьютере'}
+                    title={available ? undefined : tooOld(e.id, tools) ? 'Word 2010 и старше не умеет открывать PDF' : 'Программа не найдена на этом компьютере'}
                   >
                     <span className="radio" />
                     <b>{e.title}</b>
                     <span className={`pct ${available ? '' : 'muted'}`}>
-                      {available ? (e.id === best ? 'лучший' : '') : 'не установлен'}
+                      {available ? (e.id === best ? 'лучший' : '') : tooOld(e.id, tools) ? 'нужен 2013+' : 'не установлен'}
                     </span>
                     <span className="desc">{e.desc}</span>
                   </button>

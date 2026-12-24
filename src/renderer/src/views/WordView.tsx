@@ -141,7 +141,7 @@ export function WordView({ onBack, tools }: { onBack: () => void; tools: ToolsIn
             />
             <div className={previewOpen ? 'split-body' : 'list-body'}>
               <FileList items={files.list} renderRow={renderRow} activeId={previewOpen ? activeId : null} onActivate={setActiveId} />
-              {previewOpen && <PreviewPane item={active} resultLabel="Готовый PDF" />}
+              {previewOpen && <PreviewPane item={active} resultLabel="Готовый PDF" running={job.running} />}
             </div>
           </>
         )}

@@ -3,10 +3,15 @@
 // в памяти остаётся только текст документа.
 
 import { open, type FileHandle } from 'node:fs/promises'
+import { createHash } from 'node:crypto'
+import { promisify } from 'node:util'
 import * as zlib from 'node:zlib'
 import type { PdfImage, PdfPageModel, PdfParagraph, PdfRun } from '../shared/pdfmodel'
 
 // ───────────────────────── ZIP ─────────────────────────
+
+/** Сжатие в пуле потоков: текст большого документа не должен останавливать интерфейс. */
+const deflateRaw = promisify<Buffer, zlib.ZlibOptions, Buffer>(zlib.deflateRaw)
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256)
@@ -47,7 +52,7 @@ export class ZipWriter {
 
   async add(name: string, data: Buffer, compress = true): Promise<void> {
     const crc = crc32(data)
-    const body = compress ? zlib.deflateRawSync(data, { level: 6 }) : data
+    const body = compress ? await deflateRaw(data, { level: 6 }) : data
     const method = compress ? 8 : 0
     const fname = Buffer.from(name, 'utf8')
     if (this.offset + body.length > 0xfffffff0) throw new Error('Документ получился больше 4 ГБ')
@@ -178,6 +183,9 @@ export class DocxBuilder {
   private hasJpeg = false
   private hasPng = false
   private pendingSect: string | null = null
+  /** Уже записанные изображения: по ключу страницы и по содержимому → имя файла в архиве. */
+  private mediaByKey = new Map<string, string>()
+  private mediaByHash = new Map<string, string>()
 
   private constructor(private zip: ZipWriter) {}
 
@@ -221,14 +229,30 @@ export class DocxBuilder {
     }
   }
 
+  /** Кладёт изображение в архив один раз, сколько бы раз оно ни встречалось; возвращает имя файла. */
+  private async media(img: PdfImage): Promise<string> {
+    const known = img.key && this.mediaByKey.get(img.key)
+    if (known) return known
+    const hash = createHash('sha1').update(img.data).digest('base64')
+    let file = this.mediaByHash.get(hash)
+    if (!file) {
+      const ext = img.mime === 'image/png' ? 'png' : 'jpeg'
+      if (ext === 'png') this.hasPng = true
+      else this.hasJpeg = true
+      const n = this.mediaByHash.size + 1
+      file = `image${n}.${ext}`
+      await this.zip.add(`word/media/${file}`, Buffer.from(img.data, 'base64'), false)
+      this.rels.push(`<Relationship Id="rIdImg${n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${file}"/>`)
+      this.mediaByHash.set(hash, file)
+    }
+    if (img.key) this.mediaByKey.set(img.key, file)
+    return file
+  }
+
   private async imageXml(img: PdfImage, maxW: number, maxH: number, marginLeft: number): Promise<string> {
+    const file = await this.media(img)
     const n = ++this.imageCount
-    const ext = img.mime === 'image/png' ? 'png' : 'jpeg'
-    if (ext === 'png') this.hasPng = true
-    else this.hasJpeg = true
-    await this.zip.add(`word/media/image${n}.${ext}`, Buffer.from(img.data, 'base64'), false)
-    const rid = `rIdImg${n}`
-    this.rels.push(`<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/image${n}.${ext}"/>`)
+    const rid = `rIdImg${/\d+/.exec(file)![0]}`
     const k = Math.min(1, maxW / img.width, maxH / img.height)
     const w = Math.max(1, img.width * k)
     const h = Math.max(1, img.height * k)
@@ -240,7 +264,7 @@ export class DocxBuilder {
       `<w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="${cx}" cy="${cy}"/>` +
       `<wp:docPr id="${n}" name="Рисунок ${n}"/><wp:cNvGraphicFramePr><a:graphicFrameLocks noChangeAspect="1"/></wp:cNvGraphicFramePr>` +
       `<a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic>` +
-      `<pic:nvPicPr><pic:cNvPr id="${n}" name="image${n}.${ext}"/><pic:cNvPicPr/></pic:nvPicPr>` +
+      `<pic:nvPicPr><pic:cNvPr id="${n}" name="${file}"/><pic:cNvPicPr/></pic:nvPicPr>` +
       `<pic:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill>` +
       `<pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="${cx}" cy="${cy}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr>` +
       `</pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing>`

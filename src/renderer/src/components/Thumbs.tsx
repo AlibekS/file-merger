@@ -1,12 +1,23 @@
 // Сетка миниатюр страниц (pdf.js) одного или нескольких документов подряд. Файлы читаются частями
 // через Range-запросы, поэтому даже гигабайтный документ открывается мгновенно. Сетка виртуализирована:
 // в DOM — только видимые ряды, миниатюры рисуются для видимых страниц, а готовые
-// изображения хранятся в ограниченном кэше (дальние освобождаются) — документ
+// изображения хранятся в ограниченном общем кэше (см. pdf-docs.ts) — документ
 // на десятки тысяч страниц не съедает память.
 
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { Icon } from '../icons'
-import { DocPool, docKey, renderThumb, type PreviewDoc } from '../pdf-docs'
+import {
+  ClosedError,
+  docFacts,
+  docKey,
+  dropChanged,
+  facts,
+  renderThumb,
+  retainDocs,
+  thumbs,
+  trimThumbs,
+  type PreviewDoc
+} from '../pdf-docs'
 import { Lightbox } from './Lightbox'
 
 const THUMB_W = 150
@@ -18,8 +29,10 @@ const PAD = 16
 /** Высота подписи с номером страницы под листом. */
 const LABEL_H = 24
 const OVERSCAN_ROWS = 2
-/** Сколько готовых миниатюр держать в памяти. */
-const CACHE_LIMIT = 300
+/** Сколько страниц рисовать одновременно: пока одна читается с диска, другая рисуется. */
+const PARALLEL = 2
+/** Сколько раз подряд открывать заново файл, который меняется на диске во время чтения. */
+const MAX_REOPEN = 3
 
 /** Страница общей нумерации (1-based) → документ и страница в нём. */
 export interface PageRef {
@@ -41,6 +54,8 @@ function locate(starts: number[], n: number): PageRef {
 
 interface Props {
   docs: PreviewDoc[]
+  /** Несколько файлов подряд: страницы подписываются номером файла в списке (даже если показан пока один). */
+  grouped?: boolean
   /** Режим выбора: щелчок отмечает страницу (номера — в общей нумерации). Без него щелчок открывает страницу крупно. */
   selected?: Set<number>
   onChange?: (pages: Set<number>) => void
@@ -50,19 +65,20 @@ interface Props {
   activeId?: string | null
 }
 
-export function Thumbs({ docs, selected, onChange, marked, activeId }: Props) {
-  const [counts, setCounts] = useState<Record<string, number>>({})
+export function Thumbs({ docs, grouped = false, selected, onChange, marked, activeId }: Props) {
   const [errors, setErrors] = useState<Record<string, string>>({})
-  const [aspect, setAspect] = useState<number | null>(null)
   const [zoomed, setZoomed] = useState<number | null>(null)
-  // Готовые миниатюры: Map в ref (без копирования объекта на каждую), перерисовка — по счётчику.
-  // Ключ включает документ, поэтому перестановка файлов не заставляет рисовать страницы заново.
-  const cache = useRef(new Map<string, string>())
-  const [, setVersion] = useState(0)
-  const pool = useRef<DocPool | null>(null)
-  const pumping = useRef(false)
+  // Миниатюры и сведения о документах лежат в общем хранилище pdf-docs; перерисовка — по счётчикам.
+  const [, setDrawn] = useState(0)
+  const [factsVersion, setFactsVersion] = useState(0)
+  const alive = useRef(false)
+  const lastAspect = useRef<number | null>(null)
   /** Страницы, которые сейчас видны (с запасом) — только их и рисуем. */
   const wanted = useRef<{ key: string; doc: PreviewDoc; page: number }[]>([])
+  const inFlight = useRef(new Set<string>())
+  const reopened = useRef(new Map<string, number>())
+  const errorsRef = useRef(errors)
+  errorsRef.current = errors
   const lastClicked = useRef<number | null>(null)
   const selectedRef = useRef(selected)
   selectedRef.current = selected
@@ -73,69 +89,109 @@ export function Thumbs({ docs, selected, onChange, marked, activeId }: Props) {
   const [viewport, setViewport] = useState({ width: 600, height: 500, top: 0 })
 
   useEffect(() => {
-    const p = new DocPool()
-    pool.current = p
-    const c = cache.current
+    alive.current = true
+    const release = retainDocs()
     return () => {
-      if (pool.current === p) pool.current = null
-      p.destroy()
-      for (const u of c.values()) if (u) URL.revokeObjectURL(u)
-      c.clear()
+      alive.current = false
+      release()
     }
   }, [])
 
-  // Состав документов как строка: сам массив docs создаётся заново при каждой отрисовке экрана.
-  const docsKey = docs.map((d) => docKey(d)).join('\u0001')
-  const firstKey = docs[0] ? docKey(docs[0]) : ''
+  // Готовые миниатюры показываются не чаще раза за кадр: сетка не перерисовывается на каждую.
+  const frame = useRef(0)
+  const redraw = useCallback(() => {
+    if (frame.current) return
+    frame.current = requestAnimationFrame(() => {
+      frame.current = 0
+      if (alive.current) setDrawn((v) => v + 1)
+    })
+  }, [])
+
   const docsRef = useRef(docs)
   docsRef.current = docs
+  const first = docs[0]
+  const firstKey = first ? docKey(first) : ''
+  /** Документы, число страниц которых ещё неизвестно. */
+  const unknown = useMemo(() => docs.filter((d) => !d.pages && !facts.has(docKey(d))).map(docKey).join('\u0001'), [docs, factsVersion])
 
-  // Пропорции листа берутся по первой странице; у документов без известного числа страниц узнаём его.
+  const learn = useCallback(async (d: PreviewDoc): Promise<void> => {
+    const key = docKey(d)
+    if (facts.has(key) || errorsRef.current[key]) return
+    for (let i = 0; ; i++) {
+      try {
+        await docFacts(d)
+        break
+      } catch (e) {
+        if (!alive.current) return
+        if (e instanceof ClosedError && i < MAX_REOPEN) continue
+        setErrors((x) => ({ ...x, [key]: (e as Error).message }))
+        return
+      }
+    }
+    if (alive.current) setFactsVersion((v) => v + 1)
+  }, [])
+
+  // Пропорции листа берутся по первой странице первого документа. Эффект зависит только от него самого:
+  // пока анализируются остальные файлы пачки, открытие не прерывается и не начинается заново.
   useEffect(() => {
     // Shift+клик не должен продолжать диапазон от страницы предыдущего документа.
     lastClicked.current = null
+    if (docsRef.current[0]) void learn(docsRef.current[0])
+  }, [firstKey, errors, learn])
+
+  useEffect(() => {
+    if (!unknown) return
     let cancelled = false
-    const probe = async (d: PreviewDoc, first: boolean): Promise<void> => {
-      const key = docKey(d)
-      try {
-        const doc = await pool.current!.get(d)
-        if (cancelled) return
-        setCounts((c) => (c[key] === doc.numPages ? c : { ...c, [key]: doc.numPages }))
-        if (first) {
-          const vp = (await doc.getPage(1)).getViewport({ scale: 1 })
-          if (!cancelled) setAspect(Math.min(2.2, Math.max(0.5, vp.height / vp.width)))
-        }
-      } catch (e) {
-        if (cancelled) return
-        setErrors((x) => ({ ...x, [key]: (e as Error).message }))
-        if (first) setAspect((a) => a ?? 1.414)
-      }
-    }
     void (async () => {
-      const list = docsRef.current
-      for (let i = 0; i < list.length && !cancelled; i++) {
-        if (i === 0 || !list[i].pages) await probe(list[i], i === 0)
+      for (const d of docsRef.current) {
+        if (cancelled) return
+        if (!d.pages) await learn(d)
       }
     })()
     return () => {
       cancelled = true
     }
-  }, [docsKey, firstKey])
+  }, [unknown, errors, learn])
+
+  // Файл могли пересохранить в другой программе: проверяем при показе и при возврате в окно.
+  useEffect(() => {
+    const check = async (): Promise<void> => {
+      const visible = new Map(wanted.current.map((w) => [docKey(w.doc), w.doc]))
+      if (docsRef.current[0]) visible.set(docKey(docsRef.current[0]), docsRef.current[0])
+      const changed = await dropChanged([...visible.values()])
+      if (!changed.length || !alive.current) return
+      setErrors({})
+      setFactsVersion((v) => v + 1)
+      for (const d of changed) void learn(d)
+    }
+    void check()
+    const onFocus = (): void => void check()
+    window.addEventListener('focus', onFocus)
+    return () => window.removeEventListener('focus', onFocus)
+  }, [firstKey, learn])
 
   const { starts, pages } = useMemo(() => {
     const starts: number[] = []
     let sum = 0
-    for (const d of docsRef.current) {
+    for (const d of docs) {
       starts.push(sum)
-      sum += d.pages || counts[docKey(d)] || 0
+      sum += facts.get(docKey(d))?.pages ?? d.pages ?? 0
     }
     return { starts, pages: sum }
-    // docsKey не включает число страниц: оно приходит вместе с анализом файла
-  }, [docsKey, counts, docs.reduce((s, d) => s + (d.pages ?? 0), 0)])
+  }, [docs, factsVersion])
 
-  const single = docs.length === 1
-  const error = single ? errors[firstKey] : undefined
+  const error = grouped ? undefined : errors[firstKey]
+  // Новый первый файл ещё открывается — сетка остаётся на месте с прежними пропорциями.
+  const aspect = facts.get(firstKey)?.aspect ?? lastAspect.current ?? (errors[firstKey] ? 1.414 : null)
+  lastAspect.current = aspect
   const ready = pages > 0 && aspect !== null && !error
+  const failed = docs.filter((d) => errors[docKey(d)])
+
+  const retry = (): void => {
+    reopened.current.clear()
+    setErrors({})
+    redraw()
+  }
 
   // ── геометрия сетки ──
   const inner = Math.max(COL_MIN, viewport.width - PAD * 2)
@@ -158,77 +214,59 @@ export function Thumbs({ docs, selected, onChange, marked, activeId }: Props) {
     return () => ro.disconnect()
   }, [ready])
 
-  // Выбор файла в списке прокручивает сетку к его страницам (но не при каждом изменении списка).
+  // Сетка прокручивается к страницам файла, когда его выбрали в списке или передвинули.
   const geometry = useRef({ cols, rowH })
   geometry.current = { cols, rowH }
+  const activeIndex = activeId ? docs.findIndex((d) => d.id === activeId) : -1
+  const activeStart = activeIndex < 0 ? -1 : starts[activeIndex]
   useEffect(() => {
     const el = scroller.current
-    if (!el || !activeId || !ready) return
-    const i = docsRef.current.findIndex((d) => d.id === activeId)
-    if (i < 0) return
+    if (!el || activeStart < 0 || !ready) return
     const g = geometry.current
-    const top = PAD + Math.floor(starts[i] / g.cols) * (g.rowH + GAP_Y)
+    const top = PAD + Math.floor(activeStart / g.cols) * (g.rowH + GAP_Y)
     if (top < el.scrollTop || top + g.rowH > el.scrollTop + el.clientHeight) el.scrollTo({ top: Math.max(0, top - PAD) })
-  }, [activeId, ready])
+  }, [activeId, activeStart, ready])
 
-  /** Освобождает невидимые миниатюры, если кэш переполнен (старые — первыми). */
-  const trim = useCallback(() => {
-    const c = cache.current
-    if (c.size <= CACHE_LIMIT) return
-    const keep = new Set(wanted.current.map((w) => w.key))
-    for (const [k, u] of c) {
-      if (c.size <= CACHE_LIMIT) break
-      if (keep.has(k)) continue
-      if (u) URL.revokeObjectURL(u)
-      c.delete(k)
-    }
-  }, [])
-
-  const pump = useCallback(async () => {
-    if (pumping.current) return
-    pumping.current = true
-    try {
-      for (;;) {
-        // следующая видимая страница без миниатюры (при прокрутке список меняется на лету)
-        const p = pool.current
-        const next = wanted.current.find((w) => !cache.current.has(w.key))
-        if (!p || !next) break
-        let url = ''
-        try {
-          url = await renderThumb(await p.get(next.doc), next.page, THUMB_W * Math.min(2, window.devicePixelRatio || 1))
-        } catch (e) {
-          // сетка размонтирована или открыта заново — документ закрыт не из-за ошибки
-          if (pool.current !== p) continue
-          console.warn('thumbnail', next.doc.name, next.page, e)
-        }
-        if (pool.current !== p) {
-          if (url) URL.revokeObjectURL(url)
-          continue
-        }
-        // пустая строка — «не удалось»: не пытаемся снова, показываем заглушку
-        cache.current.set(next.key, url)
-        trim()
-        setVersion((v) => v + 1)
+  const pump = useCallback(async (): Promise<void> => {
+    while (alive.current) {
+      // следующая видимая страница без миниатюры (при прокрутке список меняется на лету)
+      const next = wanted.current.find((w) => !thumbs.has(w.key) && !inFlight.current.has(w.key) && !errorsRef.current[docKey(w.doc)])
+      if (!next || inFlight.current.size >= PARALLEL) return
+      inFlight.current.add(next.key)
+      try {
+        await renderThumb(next.doc, next.page, THUMB_W * Math.min(2, window.devicePixelRatio || 1))
+        trimThumbs(new Set(wanted.current.map((w) => w.key)))
+      } catch (e) {
+        if (!alive.current) return
+        const key = docKey(next.doc)
+        const times = (reopened.current.get(key) ?? 0) + 1
+        reopened.current.set(key, times)
+        // Файл пересохранили или документ закрыт — открываем заново; остальное показываем пользователю.
+        if (!(e instanceof ClosedError) || times > MAX_REOPEN) {
+          errorsRef.current = { ...errorsRef.current, [key]: (e as Error).message }
+          setErrors((x) => ({ ...x, [key]: (e as Error).message }))
+        } else void learn(next.doc)
+      } finally {
+        inFlight.current.delete(next.key)
       }
-    } finally {
-      pumping.current = false
+      redraw()
     }
-  }, [trim])
+  }, [learn, redraw])
 
   const visible = useMemo(() => {
     const out: { n: number; ref: PageRef; key: string; doc: PreviewDoc }[] = []
     for (let n = fromPage; n <= toPage; n++) {
       const ref = locate(starts, n)
-      const doc = docsRef.current[ref.index]
+      const doc = docs[ref.index]
       if (doc) out.push({ n, ref, doc, key: `${docKey(doc)}#${ref.page}` })
     }
     return out
-  }, [fromPage, toPage, starts, docsKey])
+  }, [fromPage, toPage, starts, docs])
 
   useEffect(() => {
     wanted.current = visible.map((v) => ({ key: v.key, doc: v.doc, page: v.ref.page }))
-    void pump()
-  }, [visible, pump])
+    for (let i = 0; i < PARALLEL; i++) void pump()
+  }, [visible, factsVersion, errors, pump])
 
   const toggle = useCallback((n: number, shift: boolean) => {
     const selected = selectedRef.current
@@ -271,10 +309,29 @@ export function Thumbs({ docs, selected, onChange, marked, activeId }: Props) {
           </button>
         </div>
       )}
+      {grouped && failed.length > 0 && (
+        <div className="thumbs-errors" role="alert">
+          <Icon.Alert />
+          <span>
+            {failed.slice(0, 3).map((d) => (
+              <span key={d.id}>
+                <b>{d.name}</b>: {errors[docKey(d)]}
+              </span>
+            ))}
+            {failed.length > 3 && <span>и ещё {failed.length - 3}</span>}
+          </span>
+          <button className="btn sm" onClick={retry}>
+            Повторить
+          </button>
+        </div>
+      )}
       {error ? (
         <div className="empty">
           <Icon.Alert width={40} height={40} />
           <p>Не удалось открыть: {error}</p>
+          <button className="btn sm" onClick={retry}>
+            Повторить
+          </button>
         </div>
       ) : !ready ? (
         <div className="empty">
@@ -299,13 +356,13 @@ export function Thumbs({ docs, selected, onChange, marked, activeId }: Props) {
                 <Thumb
                   key={n}
                   n={n}
-                  label={single ? String(n) : `Файл ${ref.index + 1}, стр. ${ref.page}`}
-                  title={single ? `Страница ${n}` : `${doc.name} — страница ${ref.page}`}
+                  label={grouped ? `Файл ${doc.no ?? ref.index + 1}, стр. ${ref.page}` : String(n)}
+                  title={grouped ? `${doc.name} — страница ${ref.page}` : `Страница ${n}`}
                   aspect={aspect!}
-                  url={cache.current.get(key)}
+                  url={thumbs.get(key) ?? (errors[docKey(doc)] ? '' : undefined)}
                   on={selected ? selected.has(n) : !!marked?.(n)}
                   selectable={!!selected}
-                  active={!single && doc.id === activeId}
+                  active={grouped && doc.id === activeId}
                   onToggle={toggle}
                   onZoom={setZoomed}
                   left={PAD + col * (colW + GAP_X)}
