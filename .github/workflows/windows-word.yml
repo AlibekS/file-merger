@@ -4,9 +4,9 @@ name: Windows Word bridge
 on:
   push:
     branches: ['claude/**']
-    paths: ['src/main/**', 'tests/win/**', 'package-lock.json', '.github/workflows/windows-word.yml']
+    paths: ['src/main/**', 'src/shared/**', 'tests/win/**', 'package-lock.json', '.github/workflows/windows-word.yml']
   pull_request:
-    paths: ['src/main/**', 'tests/win/**', 'package-lock.json', '.github/workflows/windows-word.yml']
+    paths: ['src/main/**', 'src/shared/**', 'tests/win/**', 'package-lock.json', '.github/workflows/windows-word.yml']
   workflow_dispatch:
 
 permissions:
