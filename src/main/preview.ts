@@ -63,8 +63,11 @@ async function convertWithWord(src: string, dst: string, signal: AbortSignal): P
 export async function closePreviewWord(): Promise<void> {
   clearTimeout(wordIdle)
   if (!word) return
-  current?.abort()
-  await wordTask?.catch(() => undefined)
+  if (wordTask) {
+    // прерываем только документ, открытый в Word: предпросмотр .docx от него не зависит
+    current?.abort()
+    await wordTask.catch(() => undefined)
+  }
   clearTimeout(wordIdle)
   const session = word
   word = null
