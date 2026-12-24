@@ -17,6 +17,7 @@ import {
   plural,
   useWindowDrop
 } from '../components/common'
+import { MergePreview, PreviewToggle, usePreviewOpen } from '../components/Preview'
 import { formatBytes } from '../../../shared/estimate'
 import type { OutputTarget } from '../../../shared/types'
 import { usePersistent } from '../persist'
@@ -26,6 +27,9 @@ export function MergeView({ onBack }: { onBack: () => void }) {
   const job = useJob(files)
   const [output, setOutput] = usePersistent<OutputTarget>('merge.output', { mode: 'source' })
   const [fileName, setFileName] = useState('merged_document.pdf')
+
+  const [previewOpen, setPreviewOpen] = usePreviewOpen()
+  const [activeId, setActiveId] = useState<string | null>(null)
 
   const add = useCallback((paths: string[]) => void files.addPaths(paths), [files.addPaths])
   const dragging = useWindowDrop(add, !job.running)
@@ -117,12 +121,24 @@ export function MergeView({ onBack }: { onBack: () => void }) {
               onAdd={pick}
               disabled={job.running}
               extra={
-                <button className="btn sm ghost" onClick={sortByName} disabled={job.running} title="Отсортировать по имени">
-                  А→Я
-                </button>
+                <>
+                  <PreviewToggle open={previewOpen} onChange={setPreviewOpen} />
+                  <button className="btn sm ghost" onClick={sortByName} disabled={job.running} title="Отсортировать по имени">
+                    А→Я
+                  </button>
+                </>
               }
             />
-            <FileList items={files.list} renderRow={renderRow} reorder={job.running ? undefined : files.move} />
+            <div className={previewOpen ? 'split-body' : 'list-body'}>
+              <FileList
+                items={files.list}
+                renderRow={renderRow}
+                reorder={job.running ? undefined : files.move}
+                activeId={previewOpen ? activeId : null}
+                onActivate={setActiveId}
+              />
+              {previewOpen && <MergePreview items={active} activeId={activeId} />}
+            </div>
           </>
         )}
       </section>

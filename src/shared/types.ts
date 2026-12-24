@@ -206,6 +206,15 @@ export interface UpdateInfo {
   status: UpdateState
 }
 
+/** Документ, готовый к показу в pdf.js: сам PDF или временная PDF-копия документа Word. */
+export interface PreviewSource {
+  path: string
+  size: number
+  /** Копия сделана встроенным конвертером — вёрстка может немного отличаться от Word. */
+  approximate?: boolean
+}
+export type PreviewResult = PreviewSource | { error: string } | { cancelled: true }
+
 export interface PdfApi {
   /** process.platform: в Windows сравнение путей не учитывает регистр. */
   platform: string
@@ -225,6 +234,11 @@ export interface PdfApi {
   /** Отменяет фоновый анализ и пробное сжатие: файлов ids или (без ids) всего scope. */
   forget(scope: string, ids?: string[]): Promise<void>
   onRatios(cb: (r: { id: string; ratios: Record<CompressPreset, number> | null }[]) => void): () => void
+  /**
+   * Готовит файл из списка или результат задания к предпросмотру. Документы Word переводятся во
+   * временный PDF; новый вызов отменяет незаконченную подготовку предыдущего документа.
+   */
+  preview(path: string): Promise<PreviewResult>
   startJob(job: JobRequest): Promise<string>
   cancelJob(jobId: string): Promise<void>
   onFileProgress(cb: (p: FileProgress[]) => void): () => void

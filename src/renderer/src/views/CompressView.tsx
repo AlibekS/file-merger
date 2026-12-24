@@ -17,6 +17,7 @@ import {
   pagesLabel,
   useWindowDrop
 } from '../components/common'
+import { PreviewPane, PreviewToggle, useActiveItem, usePreviewOpen } from '../components/Preview'
 import { estimateCompressed, formatBytes, savingsPercent } from '../../../shared/estimate'
 import type { CompressPreset, OutputTarget, ToolsInfo } from '../../../shared/types'
 import { usePersistent } from '../persist'
@@ -34,6 +35,9 @@ export function CompressView({ onBack, tools }: { onBack: () => void; tools: Too
   const job = useJob(files)
   const [preset, setPreset] = usePersistent<CompressPreset>('compress.preset', 'medium')
   const [output, setOutput] = usePersistent<OutputTarget>('compress.output', { mode: 'source' })
+
+  const { active, activeId, setActiveId } = useActiveItem(files)
+  const [previewOpen, setPreviewOpen] = usePreviewOpen()
 
   const add = useCallback((paths: string[]) => void files.addPaths(paths), [files.addPaths])
   const dragging = useWindowDrop(add, !job.running)
@@ -159,8 +163,16 @@ export function CompressView({ onBack, tools }: { onBack: () => void; tools: Too
           <EmptyState icon={<CompressIcon />} onPick={pick} />
         ) : (
           <>
-            <FilesToolbar files={files} onAdd={pick} disabled={job.running} />
-            <FileList items={files.list} renderRow={renderRow} />
+            <FilesToolbar
+              files={files}
+              onAdd={pick}
+              disabled={job.running}
+              extra={<PreviewToggle open={previewOpen} onChange={setPreviewOpen} />}
+            />
+            <div className={previewOpen ? 'split-body' : 'list-body'}>
+              <FileList items={files.list} renderRow={renderRow} activeId={previewOpen ? activeId : null} onActivate={setActiveId} />
+              {previewOpen && <PreviewPane item={active} resultLabel="Сжатый" />}
+            </div>
           </>
         )}
       </section>

@@ -8,10 +8,11 @@ import { inspect, sampleRatios } from './engine'
 import { cleanupLibreOfficeProfiles, findLibreOffice, hasMsWord, inspectDocument, killWordSessions } from './word'
 import { EXTENSIONS, isWordFile } from '../shared/formats'
 import { findTools } from './tools'
-import { startJob, cancelJob, concurrency, hasActiveJobs, onJobsIdle, abortAllJobs } from './jobs'
+import { startJob, cancelJob, concurrency, hasActiveJobs, isJobOutput, onJobsIdle, abortAllJobs } from './jobs'
+import { cleanupPreviews, preparePreview } from './preview'
 import { run, runPool } from './proc'
 import { initUpdater } from './updater'
-import type { FileInfo, FileKind, JobRequest, ToolsInfo } from '../shared/types'
+import type { FileInfo, FileKind, JobRequest, PreviewResult, ToolsInfo } from '../shared/types'
 
 const isMac = process.platform === 'darwin'
 const isWin = process.platform === 'win32'
@@ -379,6 +380,15 @@ function registerIpc(): void {
     }
   })
 
+  ipcMain.handle('files:preview', async (_e, path: string): Promise<PreviewResult> => {
+    if (!allowedFiles.has(pathKey(path)) && !isJobOutput(path)) return { error: 'Нет доступа к файлу' }
+    // результат задания читается через тот же протокол, что и файлы из списка
+    allowedFiles.add(pathKey(path))
+    const r = await preparePreview(path)
+    if ('path' in r) allowedFiles.add(pathKey(r.path))
+    return r
+  })
+
   ipcMain.handle('job:start', (e, req: JobRequest) => startJob(e.sender, req))
   ipcMain.handle('job:cancel', (_e, id: string) => cancelJob(id))
   ipcMain.handle('shell:show', (_e, p: string) => shell.showItemInFolder(p))
@@ -423,6 +433,7 @@ app.whenReady().then(() => {
 
 app.on('will-quit', () => {
   // Временные профили LibreOffice больше не нужны; Word, не успевший закрыться штатно, — завершаем.
+  cleanupPreviews()
   cleanupLibreOfficeProfiles()
   killWordSessions()
 })
@@ -440,6 +451,7 @@ async function prepareQuitForUpdate(): Promise<void> {
   sampleAbort.abort()
   const stopped = Promise.all([...activeSamples]).catch(() => undefined)
   await Promise.race([stopped, new Promise<void>((r) => setTimeout(r, QUIT_TIMEOUT_MS))])
+  cleanupPreviews()
   cleanupLibreOfficeProfiles()
   killWordSessions()
   readyToQuit = true

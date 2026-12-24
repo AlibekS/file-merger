@@ -139,13 +139,50 @@ export async function inspectDocument(id: string, path: string): Promise<FileInf
 // Сценарий PowerShell держит один экземпляр Word на всё задание и принимает команды через stdin.
 // Пути и сообщения передаются в base64 (UTF-8), чтобы кириллица не зависела от кодовой страницы консоли.
 // Протокол: «BOOT <pid,…>» (WINWORD.EXE, запущенные до нас) → «READY <pid>» (наш WINWORD.EXE) →
-// на каждую команду «OK» или «ERR <base64>».
+// на каждую команду «OK» или «ERR <код HRESULT> <base64>».
+//
+// Методы Word с пропусками среди необязательных параметров вызываются только через Invoke-Named:
+// [Type]::Missing, переданный из PowerShell позиционно, приходит в COM-сервер не как «параметр не указан»
+// (DISP_E_PARAMNOTFOUND), а как пустое значение VT_EMPTY, и Documents.Open завершается ошибкой E_POINTER —
+// «Ссылка на объект не указывает на экземпляр объекта». Проверяется в tests/win (заглушка Word).
 const WORD_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
 $utf8 = New-Object System.Text.UTF8Encoding $false
-$m = [Type]::Missing
 function Send([string]$s) { [Console]::Out.WriteLine($s); [Console]::Out.Flush() }
 function B64([string]$s) { [Convert]::ToBase64String($utf8.GetBytes($s)) }
+function Invoke-Named($target, [string]$method, $named) {
+  # Именованные аргументы IDispatch: неуказанные параметры остаются действительно неуказанными.
+  $names = [string[]]@($named.Keys)
+  $values = New-Object 'object[]' $names.Length
+  for ($i = 0; $i -lt $names.Length; $i++) {
+    $v = $named[$names[$i]]
+    if ($v -is [System.Management.Automation.PSObject]) { $v = $v.PSObject.BaseObject }
+    $values[$i] = $v
+  }
+  return [System.__ComObject].InvokeMember($method, [Reflection.BindingFlags]::InvokeMethod, $null, $target, $values, $null, $null, $names)
+}
+function Root-Error($e) {
+  while ($e.InnerException -ne $null) { $e = $e.InnerException }
+  return $e
+}
+function Open-Document([string]$src) {
+  # Только для чтения; заведомо неверный пароль не даёт Word показать окно ввода пароля;
+  # NoEncodingDialog — без окна выбора кодировки для .txt/.rtf/.doc.
+  $docs = $word.Documents
+  try {
+    return Invoke-Named $docs 'Open' ([ordered]@{
+      FileName = $src; ConfirmConversions = $false; ReadOnly = $true; AddToRecentFiles = $false
+      PasswordDocument = 'pdfstudio-no-password'; PasswordTemplate = 'pdfstudio-no-password'
+      Visible = $false; OpenAndRepair = $false; NoEncodingDialog = $true
+    })
+  } catch {
+    # E_POINTER (0x80004003), «несоответствие типа», «параметр не найден», E_INVALIDARG: дело не в документе,
+    # а в наборе параметров — повторяем с минимальным. Остальные ошибки (пароль, повреждение) не повторяем.
+    $hr = (Root-Error $_.Exception).HResult
+    if (@(-2147467261, -2147352571, -2147352572, -2147024809) -notcontains $hr) { throw }
+    return $docs.Open($src, $false, $true, $false, 'pdfstudio-no-password')
+  }
+}
 function WordPids { @(Get-Process -Name WINWORD -ErrorAction SilentlyContinue | ForEach-Object { $_.Id }) }
 try {
   Add-Type -Namespace PdfStudio -Name Win32 -MemberDefinition @'
@@ -200,20 +237,24 @@ try {
       $job = $utf8.GetString([Convert]::FromBase64String($line)) | ConvertFrom-Json
       if ($word -eq $null) { $word = Start-Word; Send ('PID ' + $script:wordPid) }
       if ($job.op -eq 'docx') { Disable-PdfWarning }
-      # Все 16 параметров Documents.Open: только для чтения; заведомо неверный пароль не даёт Word показать
-      # окно ввода пароля; Visible = false; OpenAndRepair = false; NoEncodingDialog = true — без окна
-      # выбора кодировки для .txt/.rtf/.doc.
-      $doc = $word.Documents.Open($job.src, $false, $true, $false, 'pdfstudio-no-password', 'pdfstudio-no-password', $false, $m, $m, 0, $m, $false, $false, $m, $true, $m)
+      $doc = Open-Document ([string]$job.src)
+      if ($doc -eq $null) { throw 'Word не вернул открытый документ' }
       if ($job.op -eq 'docx') {
         # 16 = wdFormatDocumentDefault (.docx)
-        $doc.SaveAs2($job.dst, 16)
+        $null = $doc.SaveAs2([string]$job.dst, 16)
       } else {
         # 17 = wdExportFormatPDF; закладки из заголовков, теги структуры, растр для отсутствующих шрифтов.
-        $doc.ExportAsFixedFormat($job.dst, 17, $false, 0, 0, 1, 1, 0, $true, $true, 1, $true, $true, $false)
+        try {
+          $null = $doc.ExportAsFixedFormat([string]$job.dst, 17, $false, 0, 0, 1, 1, 0, $true, $true, 1, $true, $true, $false)
+        } catch {
+          # 17 = wdFormatPDF: тот же PDF без закладок — если экспорт с параметрами не удался.
+          $null = $doc.SaveAs2([string]$job.dst, 17)
+        }
       }
       Send 'OK'
     } catch {
-      Send ('ERR ' + (B64 $_.Exception.Message))
+      $e = Root-Error $_.Exception
+      Send ('ERR ' + ('0x{0:X8}' -f $e.HResult) + ' ' + (B64 $e.Message))
       # Если Word аварийно завершился, следующий документ откроется в новом экземпляре.
       try { $null = $word.Version } catch { $word = $null }
     } finally {
@@ -233,15 +274,23 @@ try {
 
 const fromB64 = (s: string): string => Buffer.from(s, 'base64').toString('utf8')
 
-function wordMessage(raw: string, op: WordOp): string {
-  const msg = raw.trim().replace(/\s+/g, ' ')
+/** Документ закрыт паролем: другие движки его тоже не откроют, повторять ими бессмысленно. */
+export class DocumentLockedError extends Error {}
+/** Word не запускается или завис: ждать его снова для каждого следующего файла не стоит. */
+export class WordUnavailableError extends Error {}
+
+/** Ошибка Word по строке ответа «ERR <HRESULT> <base64>». */
+function wordError(line: string, op: WordOp): Error {
+  const [, code = '', text = ''] = line.split(' ')
+  const msg = fromB64(text).trim().replace(/\s+/g, ' ')
   if (op === 'docx') {
-    if (/password|парол/i.test(msg)) return 'PDF защищён паролем — введите пароль к файлу в списке'
+    if (/password|парол/i.test(msg)) return new DocumentLockedError('PDF защищён паролем — введите пароль к файлу в списке')
     if (/permission|protect|restrict|разреш|защищ|огранич/i.test(msg)) {
-      return 'Microsoft Word не открывает этот PDF из-за ограничений на редактирование — выберите встроенный движок или LibreOffice'
+      return new Error('Microsoft Word не открывает этот PDF из-за ограничений на редактирование — выберите встроенный движок или LibreOffice')
     }
-  } else if (/password|парол/i.test(msg)) return 'Документ защищён паролем — снимите пароль в Word и добавьте файл снова'
-  return msg ? `Microsoft Word: ${msg}` : 'Microsoft Word не смог открыть документ'
+  } else if (/password|парол/i.test(msg)) return new DocumentLockedError('Документ защищён паролем — снимите пароль в Word и добавьте файл снова')
+  // Код ошибки — для диагностики: сообщения вроде «Ссылка на объект…» сами по себе ничего не объясняют.
+  return new Error(msg ? `Microsoft Word: ${msg} (${code})` : `Microsoft Word не смог обработать документ (${code})`)
 }
 
 /** Сколько ждать запуска Word (первый запуск Office бывает долгим). */
@@ -333,11 +382,11 @@ export class WordSession {
       if (first === 'TIMEOUT' || boot === 'TIMEOUT') {
         // Word завис при запуске (окно активации, безопасного режима…) — его PID ещё не известен.
         await this.kill()
-        throw new Error('Microsoft Word не запустился за 2 минуты — возможно, он ждёт ответа в окне активации Office или восстановления документов. Откройте Word вручную, закройте окна и повторите.')
+        throw new WordUnavailableError('Microsoft Word не запустился за 2 минуты — возможно, он ждёт ответа в окне активации Office или восстановления документов. Откройте Word вручную, закройте окна и повторите.')
       }
       const reason = first.startsWith('FATAL ') ? fromB64(first.slice(6)) : 'не удалось запустить'
       await this.kill()
-      throw new Error(`Microsoft Word недоступен: ${reason.trim()}`)
+      throw new WordUnavailableError(`Microsoft Word недоступен: ${reason.trim()}`)
     })()
     this.ready = ready
     // Неудачный запуск не кэшируем: следующий документ попробует запустить Word заново.
@@ -384,14 +433,14 @@ export class WordSession {
       }
       if (line === 'TIMEOUT') {
         await this.kill()
-        throw new Error(
+        throw new WordUnavailableError(
           `Microsoft Word не ответил за ${WORD_DOC_TIMEOUT_MS[op] / 60_000} мин — вероятно, он ждёт ответа в скрытом окне ` +
             '(активация Office, недоступный сетевой шаблон, восстановление документа). Word перезапущен для следующих файлов.'
         )
       }
       if (line === 'EXIT') throw new Error('Microsoft Word неожиданно завершил работу')
       if (signal?.aborted) throw new CancelledError()
-      if (line.startsWith('ERR ')) throw new Error(wordMessage(fromB64(line.slice(4)), op))
+      if (line.startsWith('ERR ')) throw wordError(line, op)
       if (line !== 'OK' || !existsSync(tmp)) throw new Error(`Microsoft Word не создал ${op === 'docx' ? 'документ' : 'PDF'}`)
       await commit(tmp, dst)
     } finally {

@@ -4,12 +4,13 @@ import { cpus, totalmem } from 'node:os'
 import { stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { WebContents } from 'electron'
-import type { FileProgress, JobFile, JobProgress, JobRequest, FileStatus } from '../shared/types'
+import type { FileProgress, JobFile, JobProgress, JobRequest, FileStatus, WordEngine } from '../shared/types'
+import { OOXML_EXTENSIONS, extOf } from '../shared/formats'
 import { compressFile, mergeFiles, splitAllPages, extractRanges, PasswordError, MergeInputError } from './engine'
 import { CancelledError, runPool } from './proc'
-import { WordSession, convertBuiltin, convertWithLibreOffice, engineConcurrency, findLibreOffice } from './word'
+import { DocumentLockedError, WordSession, WordUnavailableError, convertBuiltin, convertWithLibreOffice, engineConcurrency, findLibreOffice } from './word'
 import { convertPdfToWord, pdfWordConcurrency } from './pdfword'
-import { uniquePath, release, stem, ensureDir, sanitizeFileName, rmDirIfEmpty, samePath } from './fsutil'
+import { pathKey, uniquePath, release, stem, ensureDir, sanitizeFileName, rmDirIfEmpty, samePath } from './fsutil'
 import { parseRanges, clampRanges, pagesToRanges, rangeLabel, type PageRange } from '../shared/ranges'
 
 interface ActiveJob {
@@ -20,6 +21,12 @@ interface ActiveJob {
 }
 
 const jobs = new Map<string, ActiveJob>()
+/** Файлы, созданные заданиями (ключи — pathKey): их можно открыть в предпросмотре. */
+const outputs = new Set<string>()
+
+export function isJobOutput(path: string): boolean {
+  return outputs.has(pathKey(path))
+}
 let jobCounter = 0
 const idleListeners = new Set<() => void>()
 
@@ -78,6 +85,7 @@ class Reporter {
   ) {}
 
   file(fileId: string, status: FileStatus, extra: Partial<FileProgress> = {}): void {
+    if (extra.outputPath) outputs.add(pathKey(extra.outputPath))
     const prev = this.queue.get(fileId)
     this.queue.set(fileId, { ...prev, jobId: this.jobId, fileId, status, ...extra })
     if (status === 'processing') this.fractions.set(fileId, extra.fraction ?? 0)
@@ -139,6 +147,49 @@ function errorStatus(e: unknown): { status: FileStatus; message: string } {
   if (e instanceof CancelledError) return { status: 'cancelled', message: 'Отменено' }
   if (e instanceof PasswordError) return { status: 'locked', message: e.message }
   return { status: 'error', message: e instanceof Error ? e.message : String(e) }
+}
+
+const ENGINE_NAMES: Record<WordEngine, string> = { word: 'Microsoft Word', libreoffice: 'LibreOffice', builtin: 'встроенным конвертером' }
+/** После стольких отказов Word подряд остальные файлы задания сразу идут на запасной движок. */
+const WORD_GIVE_UP = 3
+
+/**
+ * Конвертация выбранным движком; если отказал Microsoft Word — запасными по очереди. Возвращает
+ * пояснение для строки файла, когда результат сделан не тем движком, который выбрал пользователь.
+ */
+function wordFallback(engine: WordEngine): (convert: (e: WordEngine) => Promise<void>, spare: WordEngine[]) => Promise<string | undefined> {
+  let failures = 0
+  let lastError: Error | null = null
+  return async (convert, spare) => {
+    if (engine !== 'word') {
+      await convert(engine)
+      return undefined
+    }
+    if (failures < WORD_GIVE_UP || !spare.length) {
+      try {
+        await convert('word')
+        failures = 0
+        return undefined
+      } catch (e) {
+        if (e instanceof CancelledError || e instanceof PasswordError || e instanceof DocumentLockedError) throw e
+        failures = e instanceof WordUnavailableError ? WORD_GIVE_UP : failures + 1
+        lastError = e as Error
+        console.error('Microsoft Word:', e)
+      }
+    }
+    const wordError = lastError!
+    for (const e of spare) {
+      try {
+        await convert(e)
+        const by = e === 'builtin' ? ENGINE_NAMES.builtin : `через ${ENGINE_NAMES[e]}`
+        return `Сделано ${by}. ${wordError.message}`
+      } catch (err) {
+        if (err instanceof CancelledError || err instanceof PasswordError) throw err
+        console.error(`запасной движок ${e}:`, err)
+      }
+    }
+    throw wordError
+  }
 }
 
 function outDirFor(file: JobFile, req: JobRequest): string {
@@ -211,8 +262,9 @@ export function startJob(wc: WebContents, req: JobRequest): string {
 
     if (req.kind === 'word') {
       const engine = req.engine
-      const soffice = engine === 'libreoffice' ? findLibreOffice() : null
+      const soffice = engine === 'builtin' ? null : findLibreOffice()
       const session = engine === 'word' ? new WordSession() : null
+      const convertWith = wordFallback(engine)
       let lastDir: string | undefined
       try {
         await runPool(
@@ -226,12 +278,18 @@ export function startJob(wc: WebContents, req: JobRequest): string {
             try {
               target = uniquePath(dir, `${stem(f.path)}.pdf`)
               await ensureDir(dir)
-              if (session) await session.convert(f.path, target, signal)
-              else if (engine === 'libreoffice') {
-                if (!soffice) throw new Error('LibreOffice не найден')
-                await convertWithLibreOffice(soffice, f.path, target, signal)
-              } else await convertBuiltin(f.path, target, `pdfstudio://file/${encodeURIComponent(f.path)}`, signal)
-              rep.file(f.id, 'done', { outputSize: (await stat(target)).size, outputPath: target })
+              const dst = target
+              const spare: WordEngine[] = []
+              if (soffice) spare.push('libreoffice')
+              if (OOXML_EXTENSIONS.includes(extOf(f.path))) spare.push('builtin')
+              const message = await convertWith(async (by) => {
+                if (by === 'word') await session!.convert(f.path, dst, signal)
+                else if (by === 'libreoffice') {
+                  if (!soffice) throw new Error('LibreOffice не найден')
+                  await convertWithLibreOffice(soffice, f.path, dst, signal)
+                } else await convertBuiltin(f.path, dst, `pdfstudio://file/${encodeURIComponent(f.path)}`, signal)
+              }, spare)
+              rep.file(f.id, 'done', { outputSize: (await stat(target)).size, outputPath: target, message })
             } catch (e) {
               const { status, message } = errorStatus(e)
               rep.file(f.id, status === 'locked' ? 'error' : status, { message })
@@ -249,8 +307,9 @@ export function startJob(wc: WebContents, req: JobRequest): string {
 
     if (req.kind === 'pdf2word') {
       const engine = req.engine
-      const soffice = engine === 'libreoffice' ? findLibreOffice() : null
+      const soffice = engine === 'builtin' ? null : findLibreOffice()
       const session = engine === 'word' ? new WordSession() : null
+      const convertWith = wordFallback(engine)
       let lastDir: string | undefined
       try {
         await runPool(
@@ -264,14 +323,19 @@ export function startJob(wc: WebContents, req: JobRequest): string {
             try {
               target = uniquePath(dir, `${stem(f.path)}.docx`)
               await ensureDir(dir)
-              await convertPdfToWord(
-                engine,
-                f,
-                target,
-                { session, soffice, fileUrl: `pdfstudio://file/${encodeURIComponent(f.path)}` },
-                { password: f.password, signal, onFraction: (x) => rep.fraction(f.id, x) }
+              const dst = target
+              const message = await convertWith(
+                (by) =>
+                  convertPdfToWord(
+                    by,
+                    f,
+                    dst,
+                    { session, soffice, fileUrl: `pdfstudio://file/${encodeURIComponent(f.path)}` },
+                    { password: f.password, signal, onFraction: (x) => rep.fraction(f.id, x) }
+                  ),
+                soffice ? ['builtin', 'libreoffice'] : ['builtin']
               )
-              rep.file(f.id, 'done', { outputSize: (await stat(target)).size, outputPath: target })
+              rep.file(f.id, 'done', { outputSize: (await stat(target)).size, outputPath: target, message })
             } catch (e) {
               const { status, message } = errorStatus(e)
               rep.file(f.id, status, { message })

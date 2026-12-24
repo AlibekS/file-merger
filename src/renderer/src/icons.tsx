@@ -117,6 +117,23 @@ export const Icon = {
       <path d="M12 5v14M5 12h14" />
     </svg>
   ),
+  Minus: (p: P) => (
+    <svg viewBox="0 0 24 24" {...stroke} {...p}>
+      <path d="M5 12h14" />
+    </svg>
+  ),
+  Zoom: (p: P) => (
+    <svg viewBox="0 0 24 24" {...stroke} {...p}>
+      <circle cx="11" cy="11" r="6.5" />
+      <path d="M20 20l-4.3-4.3M11 8.5v5M8.5 11h5" />
+    </svg>
+  ),
+  Eye: (p: P) => (
+    <svg viewBox="0 0 24 24" {...stroke} {...p}>
+      <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" />
+      <circle cx="12" cy="12" r="2.8" />
+    </svg>
+  ),
   Folder: (p: P) => (
     <svg viewBox="0 0 24 24" {...stroke} {...p}>
       <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />

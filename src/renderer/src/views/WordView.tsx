@@ -17,6 +17,7 @@ import {
   plural,
   useWindowDrop
 } from '../components/common'
+import { PreviewPane, PreviewToggle, useActiveItem, usePreviewOpen } from '../components/Preview'
 import { formatBytes } from '../../../shared/estimate'
 import { OOXML_EXTENSIONS, extOf } from '../../../shared/formats'
 import type { OutputTarget, ToolsInfo, WordEngine } from '../../../shared/types'
@@ -56,6 +57,9 @@ export function WordView({ onBack, tools }: { onBack: () => void; tools: ToolsIn
   // Выбранный ранее движок мог исчезнуть (Word удалён) — тогда берём лучший из доступных.
   const best = ENGINES.find((e) => engineAvailable(e.id, tools))!.id
   const engine = chosen && engineAvailable(chosen, tools) ? chosen : best
+
+  const { active, activeId, setActiveId } = useActiveItem(files)
+  const [previewOpen, setPreviewOpen] = usePreviewOpen()
 
   const add = useCallback((paths: string[]) => void files.addPaths(paths), [files.addPaths])
   const dragging = useWindowDrop(add, !job.running)
@@ -129,8 +133,16 @@ export function WordView({ onBack, tools }: { onBack: () => void; tools: ToolsIn
           <EmptyState icon={<WordIcon />} onPick={pick} kind="word" />
         ) : (
           <>
-            <FilesToolbar files={files} onAdd={pick} disabled={job.running} />
-            <FileList items={files.list} renderRow={renderRow} />
+            <FilesToolbar
+              files={files}
+              onAdd={pick}
+              disabled={job.running}
+              extra={<PreviewToggle open={previewOpen} onChange={setPreviewOpen} />}
+            />
+            <div className={previewOpen ? 'split-body' : 'list-body'}>
+              <FileList items={files.list} renderRow={renderRow} activeId={previewOpen ? activeId : null} onActivate={setActiveId} />
+              {previewOpen && <PreviewPane item={active} resultLabel="Готовый PDF" />}
+            </div>
           </>
         )}
       </section>
