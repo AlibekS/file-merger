@@ -191,3 +191,29 @@ c.showPage()
 c.save()
 subprocess.run(['qpdf', '--encrypt', '', 'owner-only', '256', '--modify=none', '--extract=n', '--',
                 f'{out}/layout.pdf', f'{out}/owner-locked.pdf'], check=True)
+
+# Повторяющийся логотип и длинный документ без сохранённых разрывов страниц
+import docx
+extra = f'{out}/extra'
+os.makedirs(extra, exist_ok=True)
+logo = photo(320, 160, 77)
+buf = io.BytesIO(); logo.save(buf, 'JPEG', quality=90); buf.seek(0)
+reader = ImageReader(buf)
+c = canvas.Canvas(f'{extra}/logos.pdf', pagesize=A4)
+for p in range(2):
+    c.setFont('Helvetica', 12)
+    for i in range(6):
+        y = 760 - i * 110
+        c.drawString(72, y, f'Row {i} on page {p + 1} with enough text to stay editable')
+        c.drawImage(reader, 72, y - 70, width=120, height=60)
+    c.showPage()
+c.save()
+d = docx.Document()
+for i in range(600):
+    d.add_paragraph(f'Paragraph-{i} ' + 'обычный текст документа, который переносится по строкам ' * (1 + i % 5))
+t = d.add_table(rows=200, cols=2)
+for i, r in enumerate(t.rows):
+    r.cells[0].text = f'Row-{i}'
+    r.cells[1].text = 'ячейка ' * (i % 9)
+d.add_paragraph('The-End')
+d.save(f'{extra}/long.docx')

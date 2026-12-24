@@ -4,7 +4,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { existsSync, readdirSync, statSync, rmSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
-import { homedir } from 'node:os'
+import { homedir, tmpdir } from 'node:os'
 import { execFileSync } from 'node:child_process'
 import { createRequire } from 'node:module'
 import { createServer } from 'node:http'
@@ -544,6 +544,44 @@ test('PDF в Word: список с выступом, крупный рисуно
     assert.match(x, /Пункт списка|A list item/, engine)
     assert.ok(!readdirSync(join(dir, engine)).some((n) => n.startsWith('.pdfstudio')), `${engine}: временные файлы убраны`)
   }
+})
+
+test('PDF в Word: повторяющаяся картинка хранится в документе один раз', async () => {
+  const [e] = await inspect([join(fx, 'extra/logos.pdf')])
+  const { files } = await runJob({ kind: 'pdf2word', engine: 'builtin', output: { mode: 'folder', dir: join(outDir, 'logos') }, files: [jf(e)] })
+  const out = files[e.id].outputPath
+  const list = execFileSync('unzip', ['-Z1', out]).toString()
+  assert.equal(list.match(/word\/media\//g).length, 1, list)
+  const xml = execFileSync('unzip', ['-p', out, 'word/document.xml']).toString()
+  assert.equal(xml.match(/<a:blip /g).length, 12)
+  execFileSync('unzip', ['-tq', out])
+})
+
+test('Word в PDF: длинный документ без разрывов делится на листы целиком и по порядку', async () => {
+  const [e] = await inspect([join(fx, 'extra/long.docx')], {}, 'word')
+  const { files } = await runJob({ kind: 'word', engine: 'builtin', output: { mode: 'folder', dir: join(outDir, 'long') }, files: [jf(e)] })
+  assert.equal(files[e.id].status, 'done', files[e.id].message)
+  const text = execFileSync('pdftotext', ['-layout', files[e.id].outputPath, '-'], { maxBuffer: 1e8 }).toString()
+  const order = [...text.matchAll(/Paragraph-(\d+)|Row-(\d+)|The-End/g)].map((m) => (m[1] ? Number(m[1]) : m[2] ? 1000 + Number(m[2]) : 9999))
+  assert.deepEqual(order, [...Array(600).keys(), ...Array.from({ length: 200 }, (_, i) => 1000 + i), 9999])
+  assert.ok(pages(files[e.id].outputPath) > 30)
+})
+
+test('пробное сжатие уступает заданию и не продолжается для сжатых файлов', async () => {
+  const src = join(outDir, 'sampling')
+  mkdirSync(src, { recursive: true })
+  for (let i = 0; i < 6; i++) writeFileSync(join(src, `s${i}.pdf`), readFileSync(join(fx, 'scan.pdf')))
+  const list = await inspect([src])
+  await page.evaluate((l) => {
+    window.__ratios = []
+    window.pdf.onRatios((r) => window.__ratios.push(...r.map((x) => x.id)))
+    void window.pdf.sample(l, 'sampling')
+  }, list.map((e) => ({ id: e.id, path: e.path, pages: e.info.pages })))
+  const { job } = await runJob({ kind: 'compress', preset: 'ultra', output: { mode: 'folder', dir: join(outDir, 'sampled') }, files: list.map((e) => jf(e)) })
+  assert.equal(job.succeeded, 6)
+  await new Promise((r) => setTimeout(r, 400))
+  assert.equal(await page.evaluate(() => window.__ratios.length), 0)
+  assert.ok(!readdirSync(tmpdir()).some((n) => n.startsWith('pdfstudio-sample-')), 'пробных файлов не осталось')
 })
 
 test('миниатюры: документ на 5000 страниц — в DOM только видимые', async () => {

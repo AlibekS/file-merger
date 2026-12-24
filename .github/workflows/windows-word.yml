@@ -34,4 +34,4 @@ jobs:
       - name: Calls received by fake Word
         if: always()
         shell: powershell
-        run: Get-Content tests/.tmp/*/calls.log -Encoding UTF8
+        run: Get-ChildItem tests/.tmp -Recurse -Filter calls.log | Get-Content -Encoding UTF8

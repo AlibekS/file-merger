@@ -10,7 +10,7 @@ $net = "$env:SystemRoot\Microsoft.NET\Framework64\v4.0.30319"
 $exe = Join-Path $dir 'WINWORD.EXE'
 & "$net\csc.exe" /nologo /codepage:65001 /target:winexe /platform:x64 /r:System.Windows.Forms.dll "/out:$exe" (Join-Path $PSScriptRoot 'FakeWord.cs')
 if ($LASTEXITCODE) { throw 'csc' }
-& "$net\regasm.exe" /nologo $exe /codebase "/tlb:$dir\FakeWord.tlb"
+& "$net\regasm.exe" /nologo $exe /codebase "/tlb:$(Join-Path (Split-Path $dir) 'FakeWord.tlb')"
 if ($LASTEXITCODE) { throw 'regasm' }
 $clsid = 'HKLM:\SOFTWARE\Classes\CLSID\{6F0C5A0E-5B0E-4A53-9F0E-0A4C1F5D0002}'
 Remove-Item "$clsid\InprocServer32" -Recurse -Force
